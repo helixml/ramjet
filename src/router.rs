@@ -1194,6 +1194,7 @@ impl Router {
         units: usize,
     ) -> Option<LoadGuard> {
         self.acquire_gated(upstream, units, true)
+            .map(|(guard, _)| guard)
     }
 
     /// Reserves load on a replica that is currently marked unhealthy.
@@ -1209,16 +1210,17 @@ impl Router {
         units: usize,
     ) -> Option<LoadGuard> {
         self.acquire_gated(upstream, units, false)
+            .map(|(guard, _)| guard)
     }
 
-    fn acquire_gated(
+    pub(crate) fn acquire_gated(
         self: &Arc<Self>,
         upstream: usize,
         units: usize,
         require_healthy: bool,
-    ) -> Option<LoadGuard> {
+    ) -> Option<(LoadGuard, (usize, usize))> {
         let units = units.max(1);
-        {
+        let counts = {
             let mut inner = self.inner.lock();
             let state = inner.states.get_mut(upstream)?;
             if state.drained || (require_healthy && !state.serving()) {
@@ -1226,13 +1228,17 @@ impl Router {
             }
             state.inflight += 1;
             state.load += units;
-        }
-        Some(LoadGuard {
-            router: Arc::clone(self),
-            upstream,
-            units,
-            released: false,
-        })
+            (state.inflight, state.load)
+        };
+        Some((
+            LoadGuard {
+                router: Arc::clone(self),
+                upstream,
+                units,
+                released: false,
+            },
+            counts,
+        ))
     }
 
     pub fn set_healthy(&self, upstream: usize, healthy: bool) {
@@ -1315,38 +1321,88 @@ impl LoadGuard {
     /// <https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin>.
     /// Growing a reservation after dispatch is intentionally unsupported.
     pub fn reduce_to(&mut self, units: usize) -> bool {
+        self.reduce_counts(units).is_some()
+    }
+
+    pub(crate) fn reduce_counts(&mut self, units: usize) -> Option<(usize, usize)> {
         if self.released {
-            return false;
+            return None;
         }
         let units = units.max(1);
         if units >= self.units {
-            return false;
+            return None;
         }
         let released = self.units - units;
         let mut inner = self.router.inner.lock();
-        let Some(state) = inner.states.get_mut(self.upstream) else {
-            return false;
-        };
+        let state = inner.states.get_mut(self.upstream)?;
         state.load = state.load.saturating_sub(released);
         self.units = units;
-        true
+        Some((state.inflight, state.load))
     }
 
-    fn do_release(&mut self) {
+    pub(crate) fn do_release(&mut self) -> Option<(usize, usize)> {
         if self.released {
-            return;
-        }
-        if let Some(state) = self.router.inner.lock().states.get_mut(self.upstream) {
-            state.inflight = state.inflight.saturating_sub(1);
-            state.load = state.load.saturating_sub(self.units);
+            return None;
         }
         self.released = true;
+        self.router
+            .inner
+            .lock()
+            .states
+            .get_mut(self.upstream)
+            .map(|state| {
+                state.inflight = state.inflight.saturating_sub(1);
+                state.load = state.load.saturating_sub(self.units);
+                (state.inflight, state.load)
+            })
     }
 }
 
 impl Drop for LoadGuard {
     fn drop(&mut self) {
         self.do_release();
+    }
+}
+
+struct LimitedVec {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl LimitedVec {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(64 << 10)),
+            limit,
+        }
+    }
+    fn full(&self) -> bool {
+        self.buf.len() == self.limit
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.buf
+            .extend_from_slice(&bytes[..bytes.len().min(self.limit - self.buf.len())]);
+    }
+    fn push(&mut self, byte: u8) {
+        if !self.full() {
+            self.buf.push(byte);
+        }
+    }
+    fn json_string(&mut self, text: &str) {
+        // Even unescaped text produces at least one output byte per input byte.
+        let end = text.ceil_char_boundary((self.limit - self.buf.len()).min(text.len()));
+        let _ = serde_json::to_writer(self, &text[..end]);
+    }
+}
+
+impl std::io::Write for LimitedVec {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = bytes.len().min(self.limit - self.buf.len());
+        self.buf.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1371,16 +1427,15 @@ fn canonical_prompt(body: &[u8], object: Option<&Map<String, Value>>, max_bytes:
         return fallback();
     }
     let messages = messages.map(Vec::as_slice).unwrap_or_default();
-    let mut output = Vec::with_capacity(max_bytes.min(64 << 10));
+    let mut output = LimitedVec::new(max_bytes);
     if let Some(system) = object.get("system").filter(|value| !value.is_null()) {
-        let synthetic = Map::from_iter([
-            ("role".to_owned(), Value::String("system".to_owned())),
-            ("content".to_owned(), system.clone()),
-        ]);
-        append_message(&mut output, &synthetic);
+        output.extend_from_slice(b"message\0role\0\"system\"\0");
+        append_field(&mut output, "content", Some(system));
     }
     let mut leading = 0;
-    while let Some(Value::Object(message)) = messages.get(leading) {
+    while !output.full()
+        && let Some(Value::Object(message)) = messages.get(leading)
+    {
         if !matches!(
             message.get("role").and_then(Value::as_str),
             Some("system" | "developer")
@@ -1406,15 +1461,20 @@ fn canonical_prompt(body: &[u8], object: Option<&Map<String, Value>>, max_bytes:
         "thinking",
         "response_format",
     ] {
+        if output.full() {
+            break;
+        }
         append_field(&mut output, key, object.get(key));
     }
     for message in &messages[leading..] {
+        if output.full() {
+            break;
+        }
         if let Value::Object(message) = message {
             append_message(&mut output, message);
         }
     }
-    output.truncate(max_bytes);
-    output
+    output.buf
 }
 
 /// `/v1/responses`: `instructions` render first as the system turn, then the
@@ -1424,7 +1484,7 @@ fn canonical_prompt(body: &[u8], object: Option<&Map<String, Value>>, max_bytes:
 /// serialized with sorted keys, so neither they nor key order can move the
 /// prefix.
 fn canonical_responses_prompt(object: &Map<String, Value>, max_bytes: usize) -> Vec<u8> {
-    let mut output = Vec::with_capacity(max_bytes.min(64 << 10));
+    let mut output = LimitedVec::new(max_bytes);
     output.extend_from_slice(b"responses\0");
     append_prompt_text(&mut output, "instructions", object.get("instructions"));
     for key in [
@@ -1435,33 +1495,40 @@ fn canonical_responses_prompt(object: &Map<String, Value>, max_bytes: usize) -> 
         "text",
         "chat_template_kwargs",
     ] {
+        if output.full() {
+            break;
+        }
         append_field(&mut output, key, object.get(key));
     }
     match object.get("input") {
         Some(Value::Array(items)) => {
             for item in items {
+                if output.full() {
+                    break;
+                }
                 append_field(&mut output, "item", Some(item));
             }
         }
         input => append_prompt_text(&mut output, "input", input),
     }
-    output.truncate(max_bytes);
-    output
+    output.buf
 }
 
 /// `/v1/completions`: only the prompt itself, so sampling and streaming
 /// options anywhere in the body cannot move the prefix.
 fn canonical_completion_prompt(object: &Map<String, Value>, max_bytes: usize) -> Vec<u8> {
-    let mut output = Vec::with_capacity(max_bytes.min(64 << 10));
+    let mut output = LimitedVec::new(max_bytes);
     output.extend_from_slice(b"completion\0");
     append_prompt_text(&mut output, "prompt", object.get("prompt"));
-    output.truncate(max_bytes);
-    output
+    output.buf
 }
 
 /// A string is appended as its raw bytes, so a prompt that grows by appending
 /// keeps every earlier block; anything else is canonical JSON.
-fn append_prompt_text(output: &mut Vec<u8>, key: &str, value: Option<&Value>) {
+fn append_prompt_text(output: &mut LimitedVec, key: &str, value: Option<&Value>) {
+    if output.full() {
+        return;
+    }
     match value {
         Some(Value::String(text)) => {
             output.extend_from_slice(key.as_bytes());
@@ -1473,7 +1540,7 @@ fn append_prompt_text(output: &mut Vec<u8>, key: &str, value: Option<&Value>) {
     }
 }
 
-fn append_message(output: &mut Vec<u8>, message: &Map<String, Value>) {
+fn append_message(output: &mut LimitedVec, message: &Map<String, Value>) {
     output.extend_from_slice(b"message\0");
     for key in [
         "role",
@@ -1485,11 +1552,14 @@ fn append_message(output: &mut Vec<u8>, message: &Map<String, Value>) {
         "function_call",
         "tool_call_id",
     ] {
+        if output.full() {
+            break;
+        }
         append_field(output, key, message.get(key));
     }
 }
 
-fn append_field(output: &mut Vec<u8>, key: &str, value: Option<&Value>) {
+fn append_field(output: &mut LimitedVec, key: &str, value: Option<&Value>) {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return;
     };
@@ -1502,11 +1572,17 @@ fn append_field(output: &mut Vec<u8>, key: &str, value: Option<&Value>) {
 /// Serialize JSON with recursively sorted object keys. Fingerprints must not
 /// depend on `serde_json`'s optional `preserve_order` feature, which transitive
 /// tokenizer dependencies can enable for the entire crate graph.
-fn append_canonical_json(output: &mut Vec<u8>, value: &Value) {
+fn append_canonical_json(output: &mut LimitedVec, value: &Value) {
+    if output.full() {
+        return;
+    }
     match value {
         Value::Array(values) => {
             output.push(b'[');
             for (index, value) in values.iter().enumerate() {
+                if output.full() {
+                    break;
+                }
                 if index > 0 {
                     output.push(b',');
                 }
@@ -1516,21 +1592,42 @@ fn append_canonical_json(output: &mut Vec<u8>, value: &Value) {
         }
         Value::Object(object) => {
             output.push(b'{');
+            if output.full() {
+                return;
+            }
             let mut keys = object.keys().collect::<Vec<_>>();
             keys.sort_unstable();
             for (index, key) in keys.into_iter().enumerate() {
+                if output.full() {
+                    break;
+                }
                 if index > 0 {
                     output.push(b',');
                 }
-                serde_json::to_writer(&mut *output, key)
-                    .expect("serializing a JSON object key into Vec cannot fail");
+                output.json_string(key);
                 output.push(b':');
                 append_canonical_json(output, &object[key]);
             }
             output.push(b'}');
         }
-        _ => serde_json::to_writer(output, value)
-            .expect("serializing a JSON scalar into Vec cannot fail"),
+        Value::String(text) => output.json_string(text),
+        _ => {
+            let _ = serde_json::to_writer(output, value);
+        }
+    }
+}
+
+#[test]
+fn canonical_prefix_matches_wire_goldens_at_every_cut() {
+    for (input, expected) in [
+        (r#"{"system":"é","messages":[{"role":"user","content":"x"}]}"#, b"message\0role\0\"system\"\0content\0\"\xc3\xa9\"\0message\0role\0\"user\"\0content\0\"x\"\0".as_slice()),
+        (r#"{"input":[{"z":1,"a":[true,"x\n"]}]}"#, b"responses\0item\0{\"a\":[true,\"x\\n\"],\"z\":1}\0".as_slice()),
+        (r#"{"prompt":"éx"}"#, b"completion\0prompt\0\xc3\xa9x\0".as_slice()),
+    ] {
+        let value: Value = serde_json::from_str(input).unwrap();
+        for limit in 0..=expected.len()+1 {
+            assert_eq!(canonical_prompt(input.as_bytes(), value.as_object(), limit), expected[..limit.min(expected.len())]);
+        }
     }
 }
 

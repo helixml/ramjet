@@ -526,7 +526,7 @@ pub fn parse_prometheus_text(body: &str) -> MetricMap {
             continue;
         }
         let (name_labels, rest) = match line.find('{') {
-            Some(brace) => match line[brace..].find('}') {
+            Some(brace) => match crate::dspark_guard::quoted_closing_brace(&line[brace..]) {
                 Some(end) => (
                     (&line[..brace], Some(&line[brace + 1..brace + end])),
                     &line[brace + end + 1..],
@@ -1597,7 +1597,7 @@ fn sanitize_host(mut host: HostSample) -> HostSample {
         disk.total_bytes.is_finite() && disk.used_bytes.is_finite() && disk.total_bytes >= 0.0
     });
     for disk in &mut host.disks {
-        disk.mount.truncate(128);
+        disk.mount.truncate(disk.mount.floor_char_boundary(128));
         match (finite(disk.inodes_total), finite(disk.inodes_used)) {
             (Some(total), Some(used)) if total > 0.0 => {
                 disk.inodes_total = Some(total);
@@ -1616,7 +1616,7 @@ fn sanitize_host(mut host: HostSample) -> HostSample {
 fn sanitize_gpus(mut gpus: Vec<GpuSample>) -> Vec<GpuSample> {
     gpus.truncate(32);
     for gpu in &mut gpus {
-        gpu.name.truncate(80);
+        gpu.name.truncate(gpu.name.floor_char_boundary(80));
         gpu.util_pct = finite(gpu.util_pct).map(|v| v.clamp(0.0, 100.0));
         gpu.mem_used_bytes = finite(gpu.mem_used_bytes).map(|v| v.max(0.0));
         gpu.mem_total_bytes = finite(gpu.mem_total_bytes).map(|v| v.max(0.0));
@@ -1722,6 +1722,18 @@ fn encode_frame(frame: &StreamFrame<'_>) -> Option<Arc<str>> {
 /// Decrements the connected-client count however the socket task ends.
 struct StreamSlot(Arc<Shared>);
 
+impl StreamSlot {
+    fn reserve(shared: &Arc<Shared>) -> Option<Self> {
+        shared
+            .stream_clients
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current < MAX_STREAM_CLIENTS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self(shared.clone()))
+    }
+}
+
 impl Drop for StreamSlot {
     fn drop(&mut self) {
         self.0.stream_clients.fetch_sub(1, Ordering::Relaxed);
@@ -1734,18 +1746,12 @@ async fn stream_handler(
 ) -> Response<Body> {
     // Reserve the slot before upgrading so a burst of connects cannot race
     // past the cap between the check and the handshake.
-    let admitted = shared
-        .stream_clients
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            (current < MAX_STREAM_CLIENTS).then_some(current + 1)
-        })
-        .is_ok();
-    if !admitted {
+    let Some(slot) = StreamSlot::reserve(&shared) else {
         return text_error(StatusCode::SERVICE_UNAVAILABLE, "too many stream clients");
-    }
+    };
     upgrade
         .on_upgrade(move |socket| async move {
-            let _slot = StreamSlot(shared.clone());
+            let _slot = slot;
             stream_socket(shared, socket).await;
         })
         .into_response()
@@ -2142,8 +2148,8 @@ impl Sampler {
                 }
                 response.text().await.ok()
             }
-        }))
-        .await;
+        }));
+        let (engine_bodies, (host, gpus)) = tokio::join!(engine_bodies, self.host.sample());
         let mut scrapes = Vec::with_capacity(self.upstreams.len());
         for (base, body) in self.upstreams.iter().zip(engine_bodies) {
             let endpoint = base.as_str().trim_end_matches('/').to_owned();
@@ -2163,7 +2169,6 @@ impl Sampler {
         apply_engine_cache_fallback(&mut serving, &scrapes);
         let engines: Vec<EngineSample> = scrapes.into_iter().map(|scrape| scrape.sample).collect();
 
-        let (host, gpus) = self.host.sample().await;
         let host = host.map(sanitize_host);
         let gpus = sanitize_gpus(gpus);
 
@@ -3327,6 +3332,36 @@ mod tests {
     }
 
     #[test]
+    fn aborted_upgrade_releases_reserved_slot() {
+        let settings = Settings::from_lookup(|_| None).unwrap();
+        let shared = Arc::new(Shared {
+            store: Store::new(settings.retention_seconds),
+            tokens: Mutex::new(TokenHistory::new(settings.token_history_days)),
+            model_tokens: Mutex::new(BTreeMap::new()),
+            stream: broadcast::channel(1).0,
+            stream_clients: AtomicUsize::new(MAX_STREAM_CLIENTS - 1),
+            upstreams: Vec::new(),
+            topology: Vec::new(),
+            hostname: None,
+            settings,
+        });
+        let slot = StreamSlot::reserve(&shared).unwrap();
+        let handshake = move || async move {
+            drop(slot);
+        };
+        assert!(StreamSlot::reserve(&shared).is_none());
+        drop(handshake);
+        assert!(StreamSlot::reserve(&shared).is_some());
+    }
+
+    #[test]
+    fn quoted_braces_do_not_end_metric_labels() {
+        let metrics = parse_prometheus_text(r#"counter{key="x\"}y"} 3 1000"#);
+        assert_eq!(metrics["counter"][0].0[0].1, "x\"}y");
+        assert!((metrics["counter"][0].1 - 3.).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn host_telemetry_is_sanitized() {
         let host = sanitize_host(HostSample {
             cpu_pct: Some(250.0),
@@ -3342,7 +3377,7 @@ mod tests {
             io_pressure_pct: Some(-2.0),
             disk_inflight: Some(-1.0),
             disks: vec![DiskSample {
-                mount: "/".repeat(200),
+                mount: "€".repeat(100),
                 total_bytes: 100.0,
                 used_bytes: 40.0,
                 inodes_total: Some(100.0),
@@ -3353,17 +3388,17 @@ mod tests {
         assert_eq!(host.iowait_pct, Some(100.0));
         assert_eq!(host.io_pressure_pct, Some(0.0));
         assert_eq!(host.disk_inflight, Some(0.0));
-        assert_eq!(host.disks[0].mount.len(), 128);
+        assert_eq!(host.disks[0].mount.len(), 126);
         assert_eq!(host.disks[0].inodes_used, Some(100.0));
         let gpus = sanitize_gpus(vec![GpuSample {
             index: 0,
-            name: "x".repeat(200),
+            name: "€".repeat(100),
             util_pct: Some(f64::INFINITY),
             throttle_sw_power: Some(7.0),
             fan_pct: Some(-3.0),
             ..GpuSample::default()
         }]);
-        assert_eq!(gpus[0].name.len(), 80);
+        assert_eq!(gpus[0].name.len(), 78);
         assert_eq!(gpus[0].util_pct, None);
         assert_eq!(gpus[0].throttle_sw_power, Some(1.0));
         assert_eq!(gpus[0].fan_pct, Some(0.0));

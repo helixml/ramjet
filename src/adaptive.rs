@@ -581,6 +581,8 @@ struct Inner {
     audit: Mutex<AuditLog>,
     auto: Mutex<AutoSample>,
     operation: AsyncMutex<()>,
+    admission: AsyncMutex<()>,
+    state_writer: Mutex<()>,
 }
 
 impl Adaptive {
@@ -604,18 +606,7 @@ impl Adaptive {
         let config = Config::load(Path::new(&path), proxy.upstream_count())?;
         let audit = AuditLog::open(&config.audit_path)?;
         let docker = Docker::new(&config.docker_socket)?;
-        docker
-            .ping()
-            .await
-            .context("connect adaptive Docker socket")?;
-        for profile in &config.profiles {
-            for engine in &profile.engines {
-                docker
-                    .verify(engine, &profile.id)
-                    .await
-                    .with_context(|| format!("verify adaptive engine {}", engine.container))?;
-            }
-        }
+        docker.verify_profiles(&config.profiles).await?;
 
         let persisted = load_state(&config.state_path)?;
         if let Some(state) = &persisted {
@@ -681,22 +672,28 @@ impl Adaptive {
                     ..AutoSample::default()
                 }),
                 operation: AsyncMutex::new(()),
+                admission: AsyncMutex::new(()),
+                state_writer: Mutex::new(()),
             }),
         };
         if pending.is_none() {
             controller.reconcile_running_profile().await?;
         }
-        controller.persist()?;
-        controller.append_audit(
-            "controller_started",
-            None,
-            pending.as_ref().map(|transition| transition.to.clone()),
-            None,
-            Some(interrupted_phase.map_or_else(
-                || "topology authority reconciled".to_owned(),
-                |phase| format!("interrupted {phase:?} fenced; rollback required").to_lowercase(),
-            )),
-        )?;
+        controller.persist().await?;
+        controller
+            .append_audit(
+                "controller_started",
+                None,
+                pending.as_ref().map(|transition| transition.to.clone()),
+                None,
+                Some(interrupted_phase.map_or_else(
+                    || "topology authority reconciled".to_owned(),
+                    |phase| {
+                        format!("interrupted {phase:?} fenced; rollback required").to_lowercase()
+                    },
+                )),
+            )
+            .await?;
         Ok(Some(controller))
     }
 
@@ -711,11 +708,10 @@ impl Adaptive {
     }
 
     pub async fn run(self) {
-        let mut interval =
-            tokio::time::interval(Duration::from_secs(self.inner.config.poll_seconds));
+        let mut interval = sample_interval(Duration::from_secs(self.inner.config.poll_seconds));
         loop {
             interval.tick().await;
-            self.auto_tick();
+            self.auto_tick().await;
         }
     }
 
@@ -781,62 +777,80 @@ impl Adaptive {
         Json(controller.status())
     }
 
-    #[allow(clippy::unused_async)] // Axum handlers return futures.
     async fn get_audit(State(controller): State<Self>) -> Response {
-        match controller.inner.audit.lock().recent(MAX_AUDIT_RECORDS) {
+        match tokio::task::spawn_blocking(move || {
+            controller.inner.audit.lock().recent(MAX_AUDIT_RECORDS)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result)
+        {
             Ok(records) => (StatusCode::OK, Json(records)).into_response(),
             Err(error) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
         }
     }
 
-    #[allow(clippy::unused_async)] // Axum handlers return futures.
     async fn set_mode(
         State(controller): State<Self>,
         Json(request): Json<ModeRequest>,
     ) -> Response {
-        if controller.inner.runtime.lock().target_profile.is_some() {
-            return api_error(StatusCode::CONFLICT, "a topology transition is in progress");
-        }
-        let previous = controller.inner.runtime.lock().mode;
-        controller.inner.runtime.lock().mode = request.mode;
-        if let Err(error) = controller.persist() {
-            controller.inner.runtime.lock().mode = previous;
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
-        }
-        if let Err(error) = controller.append_audit(
-            "mode_changed",
-            Some("manual"),
-            None,
-            None,
-            Some(format!("{previous:?} -> {:?}", request.mode).to_lowercase()),
-        ) {
-            controller.inner.runtime.lock().mode = previous;
-            let _ = controller.persist();
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
-        }
-        (StatusCode::OK, Json(controller.status())).into_response()
+        finish_command(async move {
+            let _admission = controller.inner.admission.lock().await;
+            let previous = {
+                let mut runtime = controller.inner.runtime.lock();
+                if runtime.target_profile.is_some() {
+                    return api_error(StatusCode::CONFLICT, "a topology transition is in progress");
+                }
+                std::mem::replace(&mut runtime.mode, request.mode)
+            };
+            if let Err(error) = controller.persist().await {
+                controller.inner.runtime.lock().mode = previous;
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+            if let Err(error) = controller
+                .append_audit(
+                    "mode_changed",
+                    Some("manual"),
+                    None,
+                    None,
+                    Some(format!("{previous:?} -> {:?}", request.mode).to_lowercase()),
+                )
+                .await
+            {
+                controller.inner.runtime.lock().mode = previous;
+                let _ = controller.persist().await;
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+            (StatusCode::OK, Json(controller.status())).into_response()
+        })
+        .await
     }
 
-    #[allow(clippy::unused_async)] // Axum handlers return futures.
     async fn transition(
         State(controller): State<Self>,
         Json(request): Json<TransitionRequest>,
     ) -> Response {
-        match controller.begin_transition(request.profile, "manual") {
-            Ok(()) => (StatusCode::ACCEPTED, Json(controller.status())).into_response(),
-            Err(error) => api_error(StatusCode::CONFLICT, &error.to_string()),
-        }
+        finish_command(async move {
+            match controller.begin_transition(request.profile, "manual").await {
+                Ok(()) => (StatusCode::ACCEPTED, Json(controller.status())).into_response(),
+                Err(error) => api_error(StatusCode::CONFLICT, &error.to_string()),
+            }
+        })
+        .await
     }
 
-    #[allow(clippy::unused_async)] // Axum handlers return futures.
     async fn retry_rollback(State(controller): State<Self>) -> Response {
-        match controller.begin_rollback("manual") {
-            Ok(()) => (StatusCode::ACCEPTED, Json(controller.status())).into_response(),
-            Err(error) => api_error(StatusCode::CONFLICT, &error.to_string()),
-        }
+        finish_command(async move {
+            match controller.begin_rollback("manual").await {
+                Ok(()) => (StatusCode::ACCEPTED, Json(controller.status())).into_response(),
+                Err(error) => api_error(StatusCode::CONFLICT, &error.to_string()),
+            }
+        })
+        .await
     }
 
-    fn begin_transition(&self, target: String, source: &'static str) -> anyhow::Result<()> {
+    async fn begin_transition(&self, target: String, source: &'static str) -> anyhow::Result<()> {
+        let _admission = self.inner.admission.lock().await;
         validate_id("target profile", &target)?;
         {
             let mut runtime = self.inner.runtime.lock();
@@ -845,6 +859,10 @@ impl Adaptive {
                 "topology control is not idle"
             );
             ensure!(runtime.mode != Mode::Off, "adaptive control is off");
+            ensure!(
+                source != "auto" || runtime.mode == Mode::Auto,
+                "automatic transitions disabled"
+            );
             ensure!(
                 runtime.active_profile != target,
                 "profile {target} is already active"
@@ -865,25 +883,30 @@ impl Adaptive {
             runtime.phase_started_at = unix_seconds();
             runtime.last_error = None;
         }
-        if let Err(error) = self.persist() {
+        if let Err(error) = self.persist().await {
             let mut runtime = self.inner.runtime.lock();
             runtime.phase = Phase::Idle;
             runtime.target_profile = None;
             runtime.phase_started_at = unix_seconds();
             return Err(error).context("persist topology transition intent");
         }
-        if let Err(error) = self.append_audit(
-            "transition_requested",
-            Some(source),
-            Some(target.clone()),
-            None,
-            None,
-        ) {
-            let mut runtime = self.inner.runtime.lock();
-            runtime.phase = Phase::Idle;
-            runtime.target_profile = None;
-            runtime.phase_started_at = unix_seconds();
-            let _ = self.persist();
+        if let Err(error) = self
+            .append_audit(
+                "transition_requested",
+                Some(source),
+                Some(target.clone()),
+                None,
+                None,
+            )
+            .await
+        {
+            {
+                let mut runtime = self.inner.runtime.lock();
+                runtime.phase = Phase::Idle;
+                runtime.target_profile = None;
+                runtime.phase_started_at = unix_seconds();
+            }
+            let _ = self.persist().await;
             return Err(error).context("write topology audit record");
         }
         tracing::info!(target_profile = %target, source, "adaptive topology transition accepted");
@@ -894,7 +917,8 @@ impl Adaptive {
         Ok(())
     }
 
-    fn begin_rollback(&self, source: &'static str) -> anyhow::Result<()> {
+    async fn begin_rollback(&self, source: &'static str) -> anyhow::Result<()> {
+        let _admission = self.inner.admission.lock().await;
         let target = {
             let mut runtime = self.inner.runtime.lock();
             ensure!(
@@ -910,24 +934,28 @@ impl Adaptive {
             runtime.last_error = None;
             target
         };
-        if let Err(error) = self.persist() {
+        if let Err(error) = self.persist().await {
             let mut runtime = self.inner.runtime.lock();
             runtime.phase = Phase::Failed;
             runtime.last_error = Some(error.to_string());
             return Err(error).context("persist topology rollback intent");
         }
-        if let Err(error) = self.append_audit(
-            "rollback_requested",
-            Some(source),
-            Some(target.clone()),
-            None,
-            None,
-        ) {
-            let mut runtime = self.inner.runtime.lock();
-            runtime.phase = Phase::Failed;
-            runtime.last_error = Some(error.to_string());
-            drop(runtime);
-            let _ = self.persist();
+        if let Err(error) = self
+            .append_audit(
+                "rollback_requested",
+                Some(source),
+                Some(target.clone()),
+                None,
+                None,
+            )
+            .await
+        {
+            {
+                let mut runtime = self.inner.runtime.lock();
+                runtime.phase = Phase::Failed;
+                runtime.last_error = Some(error.to_string());
+            }
+            let _ = self.persist().await;
             return Err(error).context("write topology rollback audit record");
         }
         let controller = self.clone();
@@ -950,13 +978,15 @@ impl Adaptive {
                         Some(target),
                         None,
                         Some(error.to_string()),
-                    );
-                    self.fail_pending(format!("acquire deployment lock: {error:#}"));
+                    )
+                    .await;
+                    self.fail_pending(format!("acquire deployment lock: {error:#}"))
+                        .await;
                     return;
                 }
             };
         match self.transition_once(&previous, &target).await {
-            Ok(()) => self.commit_transition(&previous, target),
+            Ok(()) => self.commit_transition(&previous, target).await,
             Err(error) => {
                 self.rollback_failed_transition(&previous, target, error)
                     .await;
@@ -964,7 +994,8 @@ impl Adaptive {
         }
     }
 
-    fn commit_transition(&self, previous: &str, target: String) {
+    async fn commit_transition(&self, previous: &str, target: String) {
+        let _admission = self.inner.admission.lock().await;
         {
             let mut runtime = self.inner.runtime.lock();
             runtime.active_profile.clone_from(&target);
@@ -973,24 +1004,26 @@ impl Adaptive {
             runtime.phase_started_at = unix_seconds();
             runtime.last_error = None;
         }
-        if let Err(error) = self.persist() {
+        if let Err(error) = self.persist().await {
             let detail = format!("persist completed transition: {error:#}");
             {
                 let mut runtime = self.inner.runtime.lock();
                 previous.clone_into(&mut runtime.active_profile);
                 runtime.target_profile = Some(target.clone());
             }
-            self.fail_pending(detail.clone());
+            self.fail_pending(detail.clone()).await;
             self.audit_best_effort(
                 "transition_failed",
                 Some("controller"),
                 Some(target),
                 None,
                 Some(detail),
-            );
+            )
+            .await;
             return;
         }
-        self.audit_best_effort("transition_completed", Some("controller"), None, None, None);
+        self.audit_best_effort("transition_completed", Some("controller"), None, None, None)
+            .await;
         tracing::info!(active_profile = %target, "adaptive topology transition completed");
     }
 
@@ -1001,7 +1034,7 @@ impl Adaptive {
         error: anyhow::Error,
     ) {
         tracing::error!(target_profile = %target, error = %error, "adaptive topology transition failed; rolling back");
-        if let Err(phase_error) = self.set_phase(Phase::RollingBack) {
+        if let Err(phase_error) = self.set_phase(Phase::RollingBack).await {
             tracing::error!(error = %phase_error, "persist rollback phase failed");
         }
         let rollback = self.rollback_once(&target, previous).await;
@@ -1013,7 +1046,8 @@ impl Adaptive {
                     Some(previous.to_owned()),
                     None,
                     None,
-                );
+                )
+                .await;
                 format!("transition failed and was rolled back: {error:#}")
             }
             Err(ref rollback) => {
@@ -1023,7 +1057,8 @@ impl Adaptive {
                     Some(previous.to_owned()),
                     None,
                     Some(rollback.to_string()),
-                );
+                )
+                .await;
                 format!("transition failed: {error:#}; rollback failed: {rollback:#}")
             }
         };
@@ -1033,13 +1068,14 @@ impl Adaptive {
             Some(target.clone()),
             None,
             Some(error.to_string()),
-        );
+        )
+        .await;
         if rollback.is_ok() {
-            if let Err(persist_error) = self.finish_rollback(target, Some(detail.clone())) {
+            if let Err(persist_error) = self.finish_rollback(target, Some(detail.clone())).await {
                 tracing::error!(error = %persist_error, "persist completed rollback failed");
             }
         } else {
-            self.fail_pending(detail);
+            self.fail_pending(detail).await;
         }
     }
 
@@ -1056,14 +1092,16 @@ impl Adaptive {
                         Some(previous),
                         None,
                         Some(error.to_string()),
-                    );
-                    self.fail_pending(format!("acquire deployment lock for rollback: {error:#}"));
+                    )
+                    .await;
+                    self.fail_pending(format!("acquire deployment lock for rollback: {error:#}"))
+                        .await;
                     return;
                 }
             };
         match self.rollback_once(&target, &previous).await {
             Ok(()) => {
-                if let Err(error) = self.finish_rollback(target, None) {
+                if let Err(error) = self.finish_rollback(target, None).await {
                     tracing::error!(error = %error, "persist retried rollback failed");
                     return;
                 }
@@ -1073,7 +1111,8 @@ impl Adaptive {
                     Some(previous),
                     None,
                     None,
-                );
+                )
+                .await;
             }
             Err(error) => {
                 self.audit_best_effort(
@@ -1082,8 +1121,10 @@ impl Adaptive {
                     Some(previous),
                     None,
                     Some(error.to_string()),
-                );
-                self.fail_pending(format!("rollback retry failed: {error:#}"));
+                )
+                .await;
+                self.fail_pending(format!("rollback retry failed: {error:#}"))
+                    .await;
             }
         }
     }
@@ -1107,7 +1148,7 @@ impl Adaptive {
         .await
         .context("timed out draining active requests")?;
 
-        self.set_phase(Phase::Stopping)?;
+        self.set_phase(Phase::Stopping).await?;
         for engine in &source.engines {
             self.inner.proxy.mark_upstream_unavailable(engine.upstream);
             self.inner.docker.stop(&engine.container).await?;
@@ -1117,9 +1158,10 @@ impl Adaptive {
                 Some(to.to_owned()),
                 Some(engine.container.clone()),
                 None,
-            );
+            )
+            .await;
         }
-        self.set_phase(Phase::Starting)?;
+        self.set_phase(Phase::Starting).await?;
         for engine in &target.engines {
             self.inner.proxy.mark_upstream_unavailable(engine.upstream);
             self.inner.docker.start(&engine.container).await?;
@@ -1129,9 +1171,10 @@ impl Adaptive {
                 Some(to.to_owned()),
                 Some(engine.container.clone()),
                 None,
-            );
+            )
+            .await;
         }
-        self.set_phase(Phase::Stabilizing)?;
+        self.set_phase(Phase::Stabilizing).await?;
         self.wait_profile_ready(target).await?;
         self.inner
             .proxy
@@ -1160,7 +1203,8 @@ impl Adaptive {
                 Some(previous.id.clone()),
                 Some(engine.container.clone()),
                 None,
-            );
+            )
+            .await;
         }
         for engine in &previous.engines {
             self.inner.proxy.mark_upstream_unavailable(engine.upstream);
@@ -1171,7 +1215,8 @@ impl Adaptive {
                 Some(previous.id.clone()),
                 Some(engine.container.clone()),
                 None,
-            );
+            )
+            .await;
         }
         self.wait_profile_ready(previous).await?;
         self.inner
@@ -1230,7 +1275,7 @@ impl Adaptive {
         Ok(())
     }
 
-    fn auto_tick(&self) {
+    async fn auto_tick(&self) {
         let requests = counter_sum(&self.inner.requests);
         let prompt_tokens = counter_sum(&self.inner.prompt_tokens);
         let completion_tokens = counter_sum(&self.inner.completion_tokens);
@@ -1309,7 +1354,7 @@ impl Adaptive {
         };
         if ready && mode == Mode::Auto {
             let target = transition.to.clone();
-            if let Err(error) = self.begin_transition(target, "auto") {
+            if let Err(error) = self.begin_transition(target, "auto").await {
                 tracing::warn!(error = %error, "automatic topology transition was not accepted");
             }
         }
@@ -1335,16 +1380,23 @@ impl Adaptive {
         from_names != to_names
     }
 
-    fn set_phase(&self, phase: Phase) -> anyhow::Result<()> {
+    async fn set_phase(&self, phase: Phase) -> anyhow::Result<()> {
         {
             let mut runtime = self.inner.runtime.lock();
             runtime.phase = phase;
             runtime.phase_started_at = unix_seconds();
         }
-        self.persist().context("persist topology transition phase")
+        self.persist()
+            .await
+            .context("persist topology transition phase")
     }
 
-    fn finish_rollback(&self, target: String, last_error: Option<String>) -> anyhow::Result<()> {
+    async fn finish_rollback(
+        &self,
+        target: String,
+        last_error: Option<String>,
+    ) -> anyhow::Result<()> {
+        let _admission = self.inner.admission.lock().await;
         {
             let mut runtime = self.inner.runtime.lock();
             runtime.phase = Phase::Idle;
@@ -1352,16 +1404,16 @@ impl Adaptive {
             runtime.phase_started_at = unix_seconds();
             runtime.last_error = last_error;
         }
-        if let Err(error) = self.persist() {
+        if let Err(error) = self.persist().await {
             let detail = format!("persist completed rollback: {error:#}");
             self.inner.runtime.lock().target_profile = Some(target);
-            self.fail_pending(detail);
+            self.fail_pending(detail).await;
             return Err(error).context("persist completed topology rollback");
         }
         Ok(())
     }
 
-    fn fail_pending(&self, error: String) {
+    async fn fail_pending(&self, error: String) {
         if let Err(fence_error) = self.inner.proxy.set_topology_active(&[]) {
             tracing::error!(error = %fence_error, "fence topology after transition failure failed");
         }
@@ -1371,19 +1423,22 @@ impl Adaptive {
             runtime.phase_started_at = unix_seconds();
             runtime.last_error = Some(error);
         }
-        if let Err(error) = self.persist() {
+        if let Err(error) = self.persist().await {
             tracing::error!(error = %error, "persist failed topology state failed");
         }
     }
 
-    fn persist(&self) -> anyhow::Result<()> {
-        let runtime = self.inner.runtime.lock();
-        let state = runtime.persisted_state();
-        drop(runtime);
-        write_state(&self.inner.config.state_path, &state)
+    async fn persist(&self) -> anyhow::Result<()> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let _writer = inner.state_writer.lock();
+            let state = inner.runtime.lock().persisted_state();
+            write_state(&inner.config.state_path, &state)
+        })
+        .await?
     }
 
-    fn append_audit(
+    async fn append_audit(
         &self,
         event: &str,
         source: Option<&str>,
@@ -1392,7 +1447,7 @@ impl Adaptive {
         detail: Option<String>,
     ) -> anyhow::Result<()> {
         let active_profile = self.inner.runtime.lock().active_profile.clone();
-        self.inner.audit.lock().append(&AuditRecord {
+        let record = AuditRecord {
             version: 1,
             timestamp_unix_ms: unix_millis(),
             event: event.to_owned(),
@@ -1401,10 +1456,12 @@ impl Adaptive {
             source: source.map(str::to_owned),
             engine,
             detail: detail.map(|value| value.chars().take(512).collect()),
-        })
+        };
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.audit.lock().append(&record)).await?
     }
 
-    fn audit_best_effort(
+    async fn audit_best_effort(
         &self,
         event: &str,
         source: Option<&str>,
@@ -1412,10 +1469,26 @@ impl Adaptive {
         engine: Option<String>,
         detail: Option<String>,
     ) {
-        if let Err(error) = self.append_audit(event, source, target_profile, engine, detail) {
+        if let Err(error) = self
+            .append_audit(event, source, target_profile, engine, detail)
+            .await
+        {
             tracing::error!(%error, audit_event = event, "write topology audit record failed");
         }
     }
+}
+
+// Continue admitted mutations through persistence and audit if the HTTP client disconnects.
+async fn finish_command(command: impl Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(command)
+        .await
+        .unwrap_or_else(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()))
+}
+
+fn sample_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
 }
 
 impl Condition {
@@ -1728,6 +1801,20 @@ impl Docker {
         Ok(Self { client })
     }
 
+    async fn verify_profiles(&self, profiles: &[Profile]) -> anyhow::Result<()> {
+        self.ping()
+            .await
+            .context("connect adaptive Docker socket")?;
+        for profile in profiles {
+            for engine in &profile.engines {
+                self.verify(engine, &profile.id)
+                    .await
+                    .with_context(|| format!("verify adaptive engine {}", engine.container))?;
+            }
+        }
+        Ok(())
+    }
+
     async fn ping(&self) -> anyhow::Result<()> {
         let response = self.client.get("http://localhost/_ping").send().await?;
         ensure!(
@@ -1938,6 +2025,13 @@ mod tests {
             load_per_engine: 99.0,
             ..Signal::default()
         }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_auto_sample_waits_a_full_period() {
+        let period = Duration::from_secs(10);
+        let start = tokio::time::Instant::now();
+        assert_eq!(sample_interval(period).tick().await, start + period);
     }
 
     #[test]

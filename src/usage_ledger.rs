@@ -506,12 +506,12 @@ impl Completion<'_> {
         let completion = usage.and_then(|usage| token_count(usage.completion));
         let decode = self
             .first_token
-            .map_or(self.elapsed, |first| self.elapsed.saturating_sub(first));
+            .map(|first| self.elapsed.saturating_sub(first));
         #[allow(clippy::cast_precision_loss)]
-        let (decode_tps, tpot_ms) = match completion {
+        let (decode_tps, tpot_ms) = match (completion, decode) {
             // Same admission rule as `ramjet_decode_tps`: short or tiny
             // completions measure scheduling noise, not decode speed.
-            Some(tokens) if decode > Duration::from_millis(500) && tokens > 8 => (
+            (Some(tokens), Some(decode)) if decode > Duration::from_millis(500) && tokens > 8 => (
                 Some(tokens as f64 / decode.as_secs_f64()),
                 Some(decode.as_secs_f64() * 1_000.0 / (tokens as f64 - 1.0).max(1.0)),
             ),
@@ -980,6 +980,9 @@ impl UsageLedger {
     }
 
     fn write(&self, db: &mut Connection, pending: &Pending, now_ms: u64) -> anyhow::Result<()> {
+        if pending.buckets.is_empty() && pending.requests.is_empty() {
+            return Ok(());
+        }
         let transaction = db.transaction()?;
         {
             let mut select = transaction.prepare_cached(
@@ -1121,7 +1124,7 @@ impl UsageLedger {
             }
         };
         let tier = query.granularity.tier();
-        let scan_from = from_ms - from_ms % tier.width();
+        let scan_from = align(from_ms);
         let model = query.model.as_deref();
 
         let db = self.db.lock();
@@ -1579,6 +1582,27 @@ mod tests {
     }
 
     #[test]
+    fn missing_first_token_leaves_decode_timing_unset() {
+        let measured = usage(10., 1., 100.);
+        let mut request = completion("t", "m", Some(&measured), 200);
+        request.first_token = None;
+        request.elapsed = Duration::from_secs(2);
+        let record = request.into_record(T0, "m".into());
+        assert_eq!((record.decode_tps, record.tpot_ms), (None, None));
+    }
+
+    #[test]
+    fn idle_flush_needs_no_write_access() {
+        let ledger = ledger();
+        ledger
+            .db
+            .lock()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        ledger.flush(T0).unwrap();
+    }
+
+    #[test]
     fn usage_ledger_minute_hour_and_local_day_buckets() {
         let ledger = ledger();
         let one = usage(10.0, 0.0, 1.0);
@@ -1601,6 +1625,17 @@ mod tests {
             minute.series[0].points[1].t - minute.series[0].points[0].t,
             2 * MINUTE_MS
         );
+        let partial_day = ledger
+            .series(
+                &SeriesQuery {
+                    granularity: Granularity::Day,
+                    tz_offset_min: -360,
+                    ..range(T0 + 2 * HOUR_MS, T0 + 3 * HOUR_MS)
+                },
+                T0 + 3 * HOUR_MS,
+            )
+            .unwrap();
+        assert_eq!(partial_day.overall.requests, 2);
         let day = |tz_offset_min| {
             ledger
                 .series(

@@ -151,6 +151,7 @@ pub struct Proxy {
 }
 
 struct Inner {
+    upstream_labels: Vec<String>,
     config: Config,
     client: reqwest::Client,
     metrics: Arc<Metrics>,
@@ -723,42 +724,37 @@ impl Drop for InflightGuard {
 }
 
 struct RoutedLoad {
-    guard: Option<LoadGuard>,
-    router: Arc<Router>,
-    metrics: Arc<Metrics>,
+    guard: LoadGuard,
+    inner: Arc<Inner>,
     upstream: usize,
-    label: String,
 }
 
 impl RoutedLoad {
-    fn publish(&self) {
-        if let Some((inflight, load, _, _)) = self.router.state(self.upstream) {
-            self.metrics
-                .upstream_inflight
-                .with_label_values(&[&self.label])
-                .set(usize_to_f64(inflight));
-            self.metrics
-                .upstream_load_units
-                .with_label_values(&[&self.label])
-                .set(usize_to_f64(load));
-        }
+    fn publish(&self, (inflight, load): (usize, usize)) {
+        let labels = [self.inner.upstream_labels[self.upstream].as_str()];
+        self.inner
+            .metrics
+            .upstream_inflight
+            .with_label_values(&labels)
+            .set(usize_to_f64(inflight));
+        self.inner
+            .metrics
+            .upstream_load_units
+            .with_label_values(&labels)
+            .set(usize_to_f64(load));
     }
 
     fn reduce_to(&mut self, units: usize) {
-        if self
-            .guard
-            .as_mut()
-            .is_some_and(|guard| guard.reduce_to(units))
-        {
-            self.publish();
+        if let Some(counts) = self.guard.reduce_counts(units) {
+            self.publish(counts);
         }
     }
 }
-
 impl Drop for RoutedLoad {
     fn drop(&mut self) {
-        drop(self.guard.take());
-        self.publish();
+        if let Some(counts) = self.guard.do_release() {
+            self.publish(counts);
+        }
     }
 }
 
@@ -1085,6 +1081,9 @@ impl Proxy {
         ));
         Ok(Self {
             inner: Arc::new(Inner {
+                upstream_labels: (0..upstream_count)
+                    .map(|i| config.upstream_label(i))
+                    .collect(),
                 config,
                 client,
                 metrics,
@@ -1471,7 +1470,7 @@ impl Proxy {
                 .assign_canary(endpoint, prepare_tokenizer_body, opaque_session);
         let prepared = PreparedRequest::with_model_aliases(
             endpoint,
-            &raw_body,
+            raw_body,
             self.inner.config.max_tokens_strip,
             &self.inner.router,
             prepare_tokenizer_body,
@@ -1487,14 +1486,6 @@ impl Proxy {
             self.inner.config.route_decode_max_load_units,
         );
         let tokenizer_body = prepared.tokenizer_body.clone();
-        let pre_route_tokens = if prepare_tokenizer_body {
-            self.inner
-                .tokenizer
-                .prepare_pre_route(endpoint, tokenizer_body.as_ref())
-                .await
-        } else {
-            None
-        };
         let requested_profile = if endpoint == Endpoint::SystemOne {
             UpstreamApiProfile::SystemOne
         } else {
@@ -1544,6 +1535,15 @@ impl Proxy {
                 .iter()
                 .find(|configured| *configured == model)
                 .map(String::as_str)
+        };
+        let pre_route_tokens = if prepare_tokenizer_body && eligible.iter().any(|&allowed| allowed)
+        {
+            self.inner
+                .tokenizer
+                .prepare_pre_route(endpoint, tokenizer_body.as_ref())
+                .await
+        } else {
+            None
         };
         // Score only the model's own replicas: the speculation baseline, the
         // horizon observation and the outcome must not come from a replica
@@ -1679,7 +1679,7 @@ impl Proxy {
             .route_prefix_single_flight
             .with_label_values(&[prefix_single_flight.mode, prefix_single_flight.outcome])
             .inc();
-        let body = Bytes::from(prepared.body);
+        let body = prepared.body;
         account.request_bytes = body.len();
         account.route_outcome = Some(decision.outcome.label());
         self.inner
@@ -1820,7 +1820,7 @@ impl Proxy {
                 self.inner
                     .metrics
                     .route_fail_open_dispatches
-                    .with_label_values(&[&self.upstream_label(candidate)])
+                    .with_label_values(&[self.upstream_label(candidate)])
                     .inc();
             }
             match outbound.send().await {
@@ -1863,8 +1863,8 @@ impl Proxy {
                             .metrics
                             .upstream_failovers
                             .with_label_values(&[
-                                &self.upstream_label(from),
-                                &self.upstream_label(candidate),
+                                self.upstream_label(from),
+                                self.upstream_label(candidate),
                                 reason,
                             ])
                             .inc();
@@ -2038,6 +2038,7 @@ impl Proxy {
         let endpoint_label = endpoint.label();
         let mut usage = Accumulator::default();
         let mut parse_buffer = Vec::new();
+        let inspect = endpoint.is_generation() || state_request.is_some();
         let mut bytes_out = 0_usize;
         let mut first_byte = None;
         let mut first_token = None;
@@ -2065,9 +2066,10 @@ impl Proxy {
                     let received = started.elapsed();
                     first_byte.get_or_insert(received);
                     bytes_out += chunk.len();
-                    if streaming {
+                    let check_first = streaming && first_token.is_none();
+                    if check_first {
                         feed_sse_chunk(&mut usage, &mut parse_buffer, &chunk);
-                        if usage.generated && first_token.is_none() {
+                        if usage.generated {
                             first_token = Some(received);
                             if status == StatusCode::OK
                                 && endpoint.is_generation()
@@ -2085,10 +2087,8 @@ impl Proxy {
                                 load_guard.reduce_to(decode_load_units);
                             }
                         }
-                    } else {
-                        parse_buffer.extend_from_slice(&chunk);
                     }
-                    if sender.send(Ok(chunk)).await.is_err() {
+                    if sender.send(Ok(chunk.clone())).await.is_err() {
                         result = "client_disconnect";
                         self.inner
                             .metrics
@@ -2096,6 +2096,15 @@ impl Proxy {
                             .with_label_values(&[endpoint_label])
                             .inc();
                         break;
+                    }
+                    if streaming && !check_first {
+                        feed_sse_chunk(&mut usage, &mut parse_buffer, &chunk);
+                    } else if !streaming && inspect {
+                        if bytes_out <= crate::usage::INSPECTION_LIMIT {
+                            parse_buffer.extend_from_slice(&chunk);
+                        } else {
+                            parse_buffer.clear();
+                        }
                     }
                 }
                 Err(error) => {
@@ -2113,9 +2122,7 @@ impl Proxy {
         }
         if result == "complete" {
             if streaming {
-                if !parse_buffer.is_empty() {
-                    usage.feed_sse_line(&parse_buffer);
-                }
+                usage.feed_sse_line(&parse_buffer);
             } else if !parse_buffer.is_empty() {
                 usage.feed_json(&parse_buffer);
             }
@@ -2334,7 +2341,7 @@ impl Proxy {
             self.inner
                 .metrics
                 .upstream_requests
-                .with_label_values(&[&self.upstream_label(upstream), response.status().as_str()])
+                .with_label_values(&[self.upstream_label(upstream), response.status().as_str()])
                 .inc();
             return Err("http");
         }
@@ -2487,31 +2494,17 @@ impl Proxy {
         units: usize,
         failing_open: bool,
     ) -> Option<RoutedLoad> {
-        let guard = if failing_open {
-            self.inner.router.acquire_failing_open(upstream, units)
-        } else {
-            self.inner.router.acquire_if_healthy(upstream, units)
-        }?;
-        let label = self.upstream_label(upstream);
-        if let Some((inflight, load, _, _)) = self.inner.router.state(upstream) {
-            self.inner
-                .metrics
-                .upstream_inflight
-                .with_label_values(&[&label])
-                .set(usize_to_f64(inflight));
-            self.inner
-                .metrics
-                .upstream_load_units
-                .with_label_values(&[&label])
-                .set(usize_to_f64(load));
-        }
-        Some(RoutedLoad {
-            guard: Some(guard),
-            router: Arc::clone(&self.inner.router),
-            metrics: Arc::clone(&self.inner.metrics),
+        let (guard, counts) = self
+            .inner
+            .router
+            .acquire_gated(upstream, units, !failing_open)?;
+        let load = RoutedLoad {
+            guard,
+            inner: Arc::clone(&self.inner),
             upstream,
-            label,
-        })
+        };
+        load.publish(counts);
+        Some(load)
     }
 
     /// Publishes the horizon effect of one approximate decision. Observation
@@ -2537,7 +2530,7 @@ impl Proxy {
             self.inner
                 .metrics
                 .route_affinity_horizon_seconds
-                .with_label_values(&[&self.upstream_label(candidate.index)])
+                .with_label_values(&[self.upstream_label(candidate.index)])
                 .set(horizon);
         }
         if decision.total_blocks > 0
@@ -2744,7 +2737,7 @@ impl Proxy {
         self.inner
             .metrics
             .upstream_requests
-            .with_label_values(&[&label, status.as_str()])
+            .with_label_values(&[label, status.as_str()])
             .inc();
     }
 
@@ -2764,7 +2757,7 @@ impl Proxy {
         self.inner
             .metrics
             .route_long_session
-            .with_label_values(&[&self.upstream_label(upstream), observation.outcome])
+            .with_label_values(&[self.upstream_label(upstream), observation.outcome])
             .inc();
     }
 
@@ -2815,7 +2808,7 @@ impl Proxy {
             self.inner
                 .metrics
                 .route_long_session_resident_tokens
-                .with_label_values(&[&self.upstream_label(index)])
+                .with_label_values(&[self.upstream_label(index)])
                 .set(*resident as f64);
         }
     }
@@ -2832,7 +2825,7 @@ impl Proxy {
             return;
         };
         counter
-            .with_label_values(&[&self.upstream_label(upstream), outcome.label()])
+            .with_label_values(&[self.upstream_label(upstream), outcome.label()])
             .inc();
     }
 
@@ -2868,8 +2861,8 @@ impl Proxy {
         candidates[tail_start..].sort_by_key(same_node);
     }
 
-    fn upstream_label(&self, upstream: usize) -> String {
-        self.inner.config.upstream_label(upstream)
+    fn upstream_label(&self, upstream: usize) -> &str {
+        &self.inner.upstream_labels[upstream]
     }
 
     pub async fn probe_loop(self) {
@@ -3005,7 +2998,7 @@ impl Proxy {
             self.inner
                 .metrics
                 .engine_park_actions
-                .with_label_values(&[&label, action.label(), outcome.label()])
+                .with_label_values(&[label, action.label(), outcome.label()])
                 .inc();
             if outcome == ParkActuationOutcome::Unsupported {
                 tracing::warn!(
@@ -3282,7 +3275,7 @@ impl Proxy {
             self.inner
                 .metrics
                 .engine_park_state
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .set(park_state.code());
         }
     }
@@ -3313,22 +3306,22 @@ impl Proxy {
             }
             metrics
                 .idle_drain_state
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .set(intent.state.code());
             metrics
                 .idle_drain_desired_running
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .set(f64::from(intent.desired_running));
             metrics
                 .idle_drain_safe_to_stop
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .set(f64::from(intent.safe_to_stop));
         }
         for (upstream, state) in &decision.transitions {
             let label = self.upstream_label(*upstream);
             metrics
                 .idle_drain_transitions
-                .with_label_values(&[&label, state.label()])
+                .with_label_values(&[label, state.label()])
                 .inc();
             tracing::info!(
                 upstream = *upstream,
@@ -3376,22 +3369,27 @@ impl Proxy {
                     .compatibility_engine_core_incarnation_commitment(upstream)
             })
             .flatten();
-        let Some(guard) = self.inner.dspark_guards.get(upstream) else {
+        let inner = Arc::clone(&self.inner);
+        let application = tokio::task::spawn_blocking(move || {
+            let guard = &inner.dspark_guards[upstream];
+            guard.apply(
+                GuardPublication {
+                    router: &inner.router,
+                    metrics: inner.metrics.as_ref(),
+                    warmup: inner.warmup_admission.as_ref(),
+                    upstream,
+                    upstream_label: &inner.upstream_labels[upstream],
+                    store: inner.dspark_guard_store.as_deref(),
+                },
+                sample,
+                attested_engine_core,
+            )
+        })
+        .await;
+        let Ok(application) = application else {
+            tracing::error!(upstream, "DSpark guard task failed");
             return;
         };
-        let upstream_label = self.upstream_label(upstream);
-        let application = guard.apply(
-            GuardPublication {
-                router: &self.inner.router,
-                metrics: self.inner.metrics.as_ref(),
-                warmup: self.inner.warmup_admission.as_ref(),
-                upstream,
-                upstream_label: &upstream_label,
-                store: self.inner.dspark_guard_store.as_deref(),
-            },
-            sample,
-            attested_engine_core,
-        );
         self.record_dspark_guard(upstream, &application);
         if let Some(reason) = application.quarantine_reason {
             tracing::error!(
@@ -3579,7 +3577,7 @@ impl Proxy {
             self.inner
                 .metrics
                 .upstream_up
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .set(0.0);
             self.inner.tokenizer.publish_admission(upstream, false);
         }
@@ -3624,7 +3622,7 @@ impl Proxy {
         self.inner
             .metrics
             .upstream_probe_time
-            .with_label_values(&[&label])
+            .with_label_values(&[label])
             .set(started.elapsed().as_secs_f64());
     }
 
@@ -3745,7 +3743,7 @@ impl Proxy {
             self.inner
                 .metrics
                 .upstream_probe_suppressed
-                .with_label_values(&[&self.upstream_label(upstream), reason])
+                .with_label_values(&[self.upstream_label(upstream), reason])
                 .inc();
             tracing::debug!(
                 upstream,
@@ -3771,14 +3769,14 @@ impl Proxy {
             self.inner
                 .metrics
                 .last_upstream_success
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .set(unix_seconds());
         } else {
             self.inner
                 .metrics
                 .upstream_probe_errors
                 .with_label_values(&[
-                    label.as_str(),
+                    label,
                     if healthy && !effective_healthy {
                         "dspark_quarantined"
                     } else {
@@ -3876,7 +3874,7 @@ impl Proxy {
                     metrics: self.inner.metrics.as_ref(),
                     warmup,
                     upstream,
-                    upstream_label: &upstream_label,
+                    upstream_label,
                     store: None,
                 },
                 probe_healthy,
@@ -3897,14 +3895,14 @@ impl Proxy {
         self.inner
             .metrics
             .upstream_warmup_ready
-            .with_label_values(&[&label])
+            .with_label_values(&[label])
             .set(f64::from(warmup.ready(upstream)));
         if let Some(outcome) = outcome {
             self.inner
                 .metrics
                 .upstream_warmup_admission
                 .with_label_values(&[
-                    &label,
+                    label,
                     self.inner.config.upstream_warmup_mode.label(),
                     outcome.label(),
                 ])
@@ -4906,7 +4904,7 @@ mod tests {
             .inner
             .metrics
             .engine_park_state
-            .with_label_values(&[&proxy.upstream_label(0)])
+            .with_label_values(&[proxy.upstream_label(0)])
             .get();
         assert!(exported.to_bits() == ParkState::Awake.code().to_bits());
     }
@@ -5199,7 +5197,7 @@ mod tests {
                     metrics: proxy.inner.metrics.as_ref(),
                     warmup: None,
                     upstream,
-                    upstream_label: &upstream_label,
+                    upstream_label,
                     store: proxy.inner.dspark_guard_store.as_deref(),
                 },
                 Ok(dspark_counters(window)),
@@ -6588,6 +6586,42 @@ mod tests {
         qwen_task.abort();
         first_replica_task.abort();
         second_replica_task.abort();
+    }
+
+    #[tokio::test]
+    async fn response_inspection_cap_preserves_the_entire_wire_body() {
+        let mut payload = br#"{"usage":{"prompt_tokens":29}}"#.to_vec();
+        payload.resize(crate::usage::INSPECTION_LIMIT + 1, b' ');
+        let expected = Bytes::from(payload);
+        let body = expected.clone();
+        let app = AxumRouter::new().fallback(any(move || {
+            let body = body.clone();
+            async move { body }
+        }));
+        let (url, server) = start_upstream(app).await;
+        let proxy = proxy_for(&[url]);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = proxy.serve(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let wire = to_bytes(response.into_body(), expected.len())
+            .await
+            .unwrap();
+        assert_eq!(wire.len(), expected.len());
+        assert!(wire == expected);
+        assert!(
+            proxy
+                .inner
+                .metrics
+                .prompt_tokens
+                .with_label_values(&[Endpoint::Chat.label()])
+                .get()
+                < f64::EPSILON
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -8003,7 +8037,7 @@ mod tests {
                 metrics: restored.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: restored.inner.dspark_guard_store.as_deref(),
             },
             Ok(dspark_counters(4)),
@@ -8019,7 +8053,7 @@ mod tests {
                 metrics: restored.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: restored.inner.dspark_guard_store.as_deref(),
             },
             Ok(dspark_counters(5)),
@@ -8054,7 +8088,7 @@ mod tests {
                 metrics: proxy.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: proxy.inner.dspark_guard_store.as_deref(),
             },
             Ok(dspark_counters(4)),
@@ -8089,7 +8123,7 @@ mod tests {
                     metrics: proxy.inner.metrics.as_ref(),
                     warmup: None,
                     upstream: 0,
-                    upstream_label: &label,
+                    upstream_label: label,
                     store: proxy.inner.dspark_guard_store.as_deref(),
                 },
                 Ok(dspark_counters(window)),
@@ -8104,7 +8138,7 @@ mod tests {
                 metrics: proxy.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: proxy.inner.dspark_guard_store.as_deref(),
             },
             Ok(dspark_counters(3)),
@@ -8130,7 +8164,7 @@ mod tests {
                 metrics: restarted.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: restarted.inner.dspark_guard_store.as_deref(),
             },
             Ok(dspark_counters(4)),
@@ -8157,7 +8191,7 @@ mod tests {
                     metrics: proxy.inner.metrics.as_ref(),
                     warmup: None,
                     upstream: 0,
-                    upstream_label: &label,
+                    upstream_label: label,
                     store: proxy.inner.dspark_guard_store.as_deref(),
                 },
                 Ok(dspark_counters(window)),
@@ -8176,7 +8210,7 @@ mod tests {
                 metrics: proxy.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: proxy.inner.dspark_guard_store.as_deref(),
             },
             Ok(dspark_counters(3)),
@@ -8194,7 +8228,7 @@ mod tests {
                 metrics: proxy.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: proxy.inner.dspark_guard_store.as_deref(),
             },
             Ok(dspark_counters(4)),
@@ -8214,7 +8248,7 @@ mod tests {
                 metrics: proxy.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: proxy.inner.dspark_guard_store.as_deref(),
             },
             Ok(dspark_counters(5)),
@@ -8250,7 +8284,7 @@ mod tests {
                 metrics: proxy.inner.metrics.as_ref(),
                 warmup: None,
                 upstream: 0,
-                upstream_label: &label,
+                upstream_label: label,
                 store: None,
             },
             Ok(dspark_counters(0)),
@@ -8878,7 +8912,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_probe_errors
-                .with_label_values(&[&proxy.upstream_label(0), "model_mismatch"])
+                .with_label_values(&[proxy.upstream_label(0), "model_mismatch"])
                 .get()
                 - 1.0)
                 .abs()
@@ -8935,7 +8969,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_up
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .get()
                 .abs()
                 < f64::EPSILON
@@ -8963,7 +8997,7 @@ mod tests {
                 .inner
                 .metrics
                 .route_fail_open_dispatches
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .get()
                 - 1.0)
                 .abs()
@@ -9000,7 +9034,7 @@ mod tests {
                 .inner
                 .metrics
                 .route_fail_open_dispatches
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .get()
                 - 1.0)
                 .abs()
@@ -9031,7 +9065,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_up
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .get()
                 - 1.0)
                 .abs()
@@ -9043,7 +9077,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_warmup_ready
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .get()
                 .abs()
                 < f64::EPSILON
@@ -9128,10 +9162,10 @@ mod tests {
         assert!(proxy.router().state(0).unwrap().3);
         let suppressed = proxy.inner.metrics.upstream_probe_suppressed.clone();
         assert!(
-            (suppressed.with_label_values(&[&label, "timeout"]).get() - 1.0).abs() < f64::EPSILON
+            (suppressed.with_label_values(&[label, "timeout"]).get() - 1.0).abs() < f64::EPSILON
         );
         assert!(
-            (suppressed.with_label_values(&[&label, "connect"]).get() - 1.0).abs() < f64::EPSILON
+            (suppressed.with_label_values(&[label, "connect"]).get() - 1.0).abs() < f64::EPSILON
         );
         // The probe failures themselves stay visible to operators.
         assert!(
@@ -9139,7 +9173,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_probe_errors
-                .with_label_values(&[&label, "timeout"])
+                .with_label_values(&[label, "timeout"])
                 .get()
                 - 1.0)
                 .abs()
@@ -9479,7 +9513,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_up
-                .with_label_values(&[&label])
+                .with_label_values(&[label])
                 .get()
                 - 1.0)
                 .abs()
@@ -9557,7 +9591,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_requests
-                .with_label_values(&[&label, "200"])
+                .with_label_values(&[label, "200"])
                 .get()
                 - 1.0)
                 .abs()
@@ -9653,7 +9687,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_requests
-                .with_label_values(&[&label, "200"])
+                .with_label_values(&[label, "200"])
                 .get()
                 < 1.0
             {
@@ -9764,8 +9798,8 @@ mod tests {
                 .metrics
                 .upstream_failovers
                 .with_label_values(&[
-                    &proxy.upstream_label(1),
-                    &proxy.upstream_label(0),
+                    proxy.upstream_label(1),
+                    proxy.upstream_label(0),
                     "state_not_found",
                 ])
                 .get()
@@ -9822,11 +9856,7 @@ mod tests {
                 .inner
                 .metrics
                 .upstream_failovers
-                .with_label_values(&[
-                    &proxy.upstream_label(0),
-                    &proxy.upstream_label(2),
-                    "connect"
-                ])
+                .with_label_values(&[proxy.upstream_label(0), proxy.upstream_label(2), "connect"])
                 .get()
                 - 1.0)
                 .abs()

@@ -16,7 +16,7 @@ use crate::{
 /// upstream wire body and the approximate route fingerprints.
 #[derive(Debug)]
 pub struct PreparedRequest {
-    pub body: Vec<u8>,
+    pub body: Bytes,
     pub fingerprints: Vec<u64>,
     pub tokenizer_body: Option<Bytes>,
     pub output_limit: OutputLimitObservation,
@@ -250,7 +250,7 @@ impl PreparedRequest {
     ) -> Self {
         Self::with_model_aliases(
             endpoint,
-            raw,
+            Bytes::copy_from_slice(raw),
             threshold,
             router,
             prepare_tokenizer_body,
@@ -260,13 +260,13 @@ impl PreparedRequest {
 
     pub(crate) fn with_model_aliases(
         endpoint: Endpoint,
-        raw: &[u8],
+        raw: Bytes,
         threshold: i64,
         router: &Router,
         prepare_tokenizer_body: bool,
         aliases: &BTreeMap<String, String>,
     ) -> Self {
-        let parsed = serde_json::from_slice::<Value>(raw).ok();
+        let parsed = serde_json::from_slice::<Value>(&raw).ok();
         let (body, object, output_limit, requested_model) = match parsed {
             Some(Value::Object(mut object)) => {
                 let alias_target = object
@@ -302,14 +302,14 @@ impl PreparedRequest {
                     stream_mode,
                 );
                 let body = if changed || alias_changed {
-                    serde_json::to_vec(&object).unwrap_or_else(|_| raw.to_vec())
+                    serde_json::to_vec(&object).map(Bytes::from).unwrap_or(raw)
                 } else {
-                    raw.to_vec()
+                    raw
                 };
                 (body, Some(object), output_limit, requested_model)
             }
             _ => (
-                raw.to_vec(),
+                raw,
                 None,
                 OutputLimitObservation::unparseable(),
                 RequestedModel::Invalid,
@@ -317,11 +317,7 @@ impl PreparedRequest {
         };
         let fingerprints = router.fingerprints_preparsed(&body, object.as_ref());
         let tokenizer_body = prepare_tokenizer_body
-            .then(|| {
-                object
-                    .as_ref()
-                    .and_then(|object| tokenization_body(endpoint, object))
-            })
+            .then(|| object.and_then(|object| tokenization_body(endpoint, object)))
             .flatten()
             .map(Bytes::from);
         Self {
@@ -360,10 +356,10 @@ impl PreparedRequest {
     }
 }
 
-fn tokenization_body(endpoint: Endpoint, object: &Map<String, Value>) -> Option<Vec<u8>> {
+fn tokenization_body(endpoint: Endpoint, object: Map<String, Value>) -> Option<Vec<u8>> {
     match endpoint {
         Endpoint::Chat if object.get("messages").is_some_and(Value::is_array) => {
-            let mut request = object.clone();
+            let mut request = object;
             let continue_final = request
                 .get("continue_final_message")
                 .and_then(Value::as_bool)
@@ -413,7 +409,7 @@ fn tokenization_body(endpoint: Endpoint, object: &Map<String, Value>) -> Option<
             serde_json::to_vec(&request).ok()
         }
         Endpoint::Completions if object.get("prompt").is_some_and(Value::is_string) => {
-            let mut request = object.clone();
+            let mut request = object;
             request.insert("return_token_strs".to_owned(), Value::Bool(false));
             serde_json::to_vec(&request).ok()
         }
@@ -480,9 +476,19 @@ mod tests {
     fn unchanged_wire_body_is_preserved_byte_for_byte() {
         let router = router();
         let raw = br#"{ "messages": [ { "role": "user", "content": "hello" } ] }"#;
+        let body = Bytes::copy_from_slice(raw);
+        let prepared = PreparedRequest::with_model_aliases(
+            Endpoint::Chat,
+            body.clone(),
+            100_000,
+            &router,
+            false,
+            &BTreeMap::new(),
+        );
+        assert_eq!(body.as_ptr(), prepared.body.as_ptr());
         assert_eq!(
             PreparedRequest::new(Endpoint::Chat, raw, 100_000, &router).body,
-            raw
+            raw.as_slice()
         );
     }
 
@@ -494,7 +500,7 @@ mod tests {
         let canonical = br#"{"model":"glm","messages":[{"role":"user","content":"qwen"}],"stream":true,"max_tokens":8}"#;
         let actual = PreparedRequest::with_model_aliases(
             Endpoint::Chat,
-            raw,
+            Bytes::from_static(raw),
             100_000,
             &router,
             true,
@@ -512,14 +518,14 @@ mod tests {
         assert_eq!(
             PreparedRequest::with_model_aliases(
                 Endpoint::Chat,
-                canonical,
+                Bytes::from_static(canonical),
                 100_000,
                 &router,
                 false,
                 &aliases
             )
             .body,
-            canonical
+            canonical.as_slice()
         );
     }
 
