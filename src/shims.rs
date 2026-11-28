@@ -118,7 +118,7 @@ pub(crate) fn sanitize_object(
     let valid_effort = object.get("reasoning_effort").is_none_or(|effort| {
         matches!(
             effort.as_str(),
-            Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+            Some("auto" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
         )
     });
     if !valid_effort {
@@ -130,10 +130,10 @@ pub(crate) fn sanitize_object(
 
 /// Collapses array-valued `content` into a plain string.
 ///
-/// Only messages whose every part is text are flattened. A message carrying an
-/// `image_url`, `video_url`, or any other non-text part is left byte-for-byte
-/// alone: this body is forwarded to the engine, so dropping a part here would
-/// silently delete the image from a vision request rather than fail it.
+/// Only non-empty messages whose every part is plain text are flattened,
+/// joining multiple parts with `\n` to match vLLM. A message carrying an empty
+/// array, metadata keys (`cache_control`, `annotations`), `image_url`,
+/// `video_url`, or any other non-text part is left byte-for-byte alone.
 fn flatten_content_parts(object: &mut Map<String, Value>) -> bool {
     let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) else {
         return false;
@@ -149,8 +149,14 @@ fn flatten_content_parts(object: &mut Map<String, Value>) -> bool {
         let Some(parts) = message.get("content").and_then(Value::as_array) else {
             continue;
         };
+        if parts.is_empty() {
+            continue;
+        }
         let mut text = String::new();
-        for part in parts {
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
             if let Some(value) = part.as_str() {
                 text.push_str(value);
             } else if let Some(value) = part.get("text").and_then(Value::as_str) {
@@ -215,17 +221,43 @@ mod tests {
 
     #[test]
     fn sanitizes_go_compatibility_fields() {
-        let body = br#"{"messages":[{"role":"assistant","content":[{"text":"hello"},{"type":"text"}]}],"max_tokens":100000,"reasoning_effort":"none"}"#;
+        let body = br#"{"messages":[{"role":"assistant","content":[{"text":"hello"},{"type":"text","text":"world"}]}],"max_tokens":100000,"reasoning_effort":"none"}"#;
         let value: Value =
             serde_json::from_slice(&sanitize_request(Endpoint::Chat, body, 100_000)).unwrap();
         assert!(value.get("max_tokens").is_none());
         assert_eq!(value["reasoning_effort"], "none");
-        assert_eq!(value["messages"][0]["content"], "hello");
+        assert_eq!(value["messages"][0]["content"], "hello\nworld");
+    }
+
+    #[test]
+    fn preserves_empty_content_arrays_and_parts_with_extra_metadata() {
+        // Empty content arrays must not be flattened into "".
+        let empty = br#"{"messages":[{"role":"assistant","content":[]}]}"#;
+        assert_eq!(sanitize_request(Endpoint::Chat, empty, 100_000), empty);
+
+        // Text parts carrying cache_control or annotations must not be flattened.
+        let cached = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}]}"#;
+        assert_eq!(sanitize_request(Endpoint::Chat, cached, 100_000), cached);
+
+        let annotated = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"hello","annotations":[{"type":"url_citation"}]}]}]}"#;
+        assert_eq!(
+            sanitize_request(Endpoint::Chat, annotated, 100_000),
+            annotated
+        );
+
+        // Missing string text field is not treated as plain flattenable text.
+        let missing_text = br#"{"messages":[{"role":"user","content":[{"type":"text"}]}]}"#;
+        assert_eq!(
+            sanitize_request(Endpoint::Chat, missing_text, 100_000),
+            missing_text
+        );
     }
 
     #[test]
     fn drops_only_unsupported_reasoning_effort() {
-        for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        for effort in [
+            "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+        ] {
             let body = format!(r#"{{"messages":[],"reasoning_effort":"{effort}"}}"#);
             let value: Value =
                 serde_json::from_slice(&sanitize_request(Endpoint::Chat, body.as_bytes(), 100_000))

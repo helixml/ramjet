@@ -34,7 +34,10 @@
 //! two conversations, and a shorter prompt never inherits a longer one's size.
 //! Only fixed outcome labels reach the journal and metrics.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -140,6 +143,20 @@ impl LongSessionObservation {
     }
 }
 
+fn continuation_matches(recorded: &[u64], candidate: &[u64]) -> bool {
+    let recorded_len = recorded.len();
+    if recorded_len == 0 || candidate.len() < recorded_len {
+        return false;
+    }
+    let shared = recorded
+        .iter()
+        .zip(candidate)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let slack = (recorded_len / CONTINUATION_SLACK_DIVISOR).max(MIN_CONTINUATION_SLACK_BLOCKS);
+    shared > 0 && shared.saturating_add(slack) >= recorded_len
+}
+
 struct Resident {
     fingerprints: Vec<u64>,
     tokens: u64,
@@ -154,23 +171,30 @@ impl Resident {
     /// the same conversation when they agree on almost the whole cap, not
     /// merely on a long shared system prompt.
     fn continued_by(&self, fingerprints: &[u64]) -> bool {
-        let recorded = self.fingerprints.len();
-        if recorded == 0 || fingerprints.len() < recorded {
-            return false;
-        }
-        let shared = self
-            .fingerprints
-            .iter()
-            .zip(fingerprints)
-            .take_while(|(left, right)| left == right)
-            .count();
-        let slack = (recorded / CONTINUATION_SLACK_DIVISOR).max(MIN_CONTINUATION_SLACK_BLOCKS);
-        shared > 0 && shared.saturating_add(slack) >= recorded
+        continuation_matches(&self.fingerprints, fingerprints)
+    }
+}
+
+struct Reservation {
+    id: u64,
+    upstream: usize,
+    fingerprints: Vec<u64>,
+    tokens: u64,
+}
+
+impl Reservation {
+    fn continued_by(&self, fingerprints: &[u64]) -> bool {
+        continuation_matches(&self.fingerprints, fingerprints)
     }
 }
 
 struct State {
     residents: Vec<Vec<Resident>>,
+    /// Active in-flight long conversations that have been placed on an upstream
+    /// but have not yet completed, so concurrent cold launches see one another
+    /// and spread across replicas instead of co-locating.
+    reservations: Vec<Reservation>,
+    next_reservation_id: u64,
     /// Calibrated tokens per fingerprint block per upstream. Replicas of
     /// different models tokenize differently, so one model's completions must
     /// not move another's estimate. `None` is uncalibrated.
@@ -202,12 +226,123 @@ impl State {
             sum / f64::from(count)
         }
     }
+
+    /// Whether `upstream` with KV capacity `capacity` can hold `estimated`
+    /// tokens alongside other resident and in-flight long conversations.
+    fn fits(
+        &self,
+        upstream: usize,
+        capacity: u64,
+        fingerprints: &[u64],
+        estimated: u64,
+        ignore_reservation: Option<u64>,
+    ) -> bool {
+        let Some(residents) = self.residents.get(upstream) else {
+            return true;
+        };
+        let other_reservations: Vec<&Reservation> = self
+            .reservations
+            .iter()
+            .filter(|reservation| {
+                reservation.upstream == upstream
+                    && ignore_reservation != Some(reservation.id)
+                    && !reservation.continued_by(fingerprints)
+            })
+            .collect();
+        let other_residents: u64 = residents
+            .iter()
+            .filter(|resident| {
+                !resident.continued_by(fingerprints)
+                    && !other_reservations
+                        .iter()
+                        .any(|reservation| resident.continued_by(&reservation.fingerprints))
+            })
+            .map(|resident| resident.tokens)
+            .sum();
+        let inflight_tokens: u64 = other_reservations
+            .iter()
+            .map(|reservation| reservation.tokens)
+            .sum();
+        other_residents
+            .saturating_add(inflight_tokens)
+            .saturating_add(estimated)
+            <= capacity
+    }
+
+    fn reserve(&mut self, upstream: usize, fingerprints: &[u64], tokens: u64) -> Option<u64> {
+        if upstream >= self.residents.len() {
+            return None;
+        }
+        self.next_reservation_id = self.next_reservation_id.wrapping_add(1).max(1);
+        let id = self.next_reservation_id;
+        self.reservations.push(Reservation {
+            id,
+            upstream,
+            fingerprints: fingerprints.to_vec(),
+            tokens,
+        });
+        Some(id)
+    }
+
+    fn release_reservation(&mut self, id: u64) {
+        self.reservations
+            .retain(|reservation| reservation.id != id);
+    }
+}
+
+/// RAII in-flight reservation for a placed long conversation.
+///
+/// Held from route selection until the response stream completes or drops so
+/// concurrent cold long conversations cannot co-locate onto the same replica
+/// before the first one finishes and records its residency.
+pub struct LongSessionGuard {
+    state: Arc<Mutex<State>>,
+    id: Option<u64>,
+    upstream: usize,
+    tokens: u64,
+}
+
+impl LongSessionGuard {
+    /// Moves the reservation when a later routing stage or failover dispatches
+    /// this request onto a different upstream.
+    pub fn retarget(&mut self, upstream: usize) {
+        let Some(id) = self.id else {
+            return;
+        };
+        if self.upstream == upstream {
+            return;
+        }
+        let mut state = self.state.lock();
+        if upstream < state.residents.len()
+            && let Some(reservation) = state
+                .reservations
+                .iter_mut()
+                .find(|reservation| reservation.id == id)
+        {
+            reservation.upstream = upstream;
+            self.upstream = upstream;
+        }
+    }
+
+    /// Upstream currently reserved by this guard.
+    #[must_use]
+    pub const fn upstream(&self) -> usize {
+        self.upstream
+    }
+}
+
+impl Drop for LongSessionGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.state.lock().release_reservation(id);
+        }
+    }
 }
 
 pub struct LongSessions {
     config: LongSessionConfig,
     max_blocks: usize,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 /// Blocks a caller should drop from the router's prefix index on `upstream`,
@@ -227,11 +362,13 @@ impl LongSessions {
         Self {
             config,
             max_blocks,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 residents: (0..upstreams).map(|_| Vec::new()).collect(),
+                reservations: Vec::new(),
+                next_reservation_id: 0,
                 tokens_per_block: vec![None; upstreams],
                 cache_reported: vec![false; upstreams],
-            }),
+            })),
         }
     }
 
@@ -246,13 +383,26 @@ impl LongSessions {
         fingerprints: &[u64],
         now: Instant,
     ) -> LongSessionObservation {
+        self.place_guarded(decision, fingerprints, now).0
+    }
+
+    /// Moves a long prompt off a replica its conversation cannot share and
+    /// returns an RAII guard reserving its estimated KV footprint while in
+    /// flight.
+    pub fn place_guarded(
+        &self,
+        decision: &mut Decision,
+        fingerprints: &[u64],
+        now: Instant,
+    ) -> (LongSessionObservation, Option<LongSessionGuard>) {
         if !self.config.enabled() || fingerprints.is_empty() {
-            return LongSessionObservation::off();
+            return (LongSessionObservation::off(), None);
         }
         let mut state = self.state.lock();
         state.prune_expired(now, self.config.ttl);
-        // A continued conversation is at least as long as its recorded turn.
-        let recorded = state
+        // A continued conversation is at least as long as its recorded or
+        // currently in-flight turn.
+        let recorded_resident = state
             .residents
             .iter()
             .flatten()
@@ -260,6 +410,14 @@ impl LongSessions {
             .map(|resident| resident.tokens)
             .max()
             .unwrap_or(0);
+        let recorded_inflight = state
+            .reservations
+            .iter()
+            .filter(|reservation| reservation.continued_by(fingerprints))
+            .map(|reservation| reservation.tokens)
+            .max()
+            .unwrap_or(0);
+        let recorded = recorded_resident.max(recorded_inflight);
         #[allow(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
@@ -272,47 +430,77 @@ impl LongSessions {
             estimated_ktokens: estimated.div_ceil(1000),
         };
         if estimated < self.config.threshold_tokens {
-            return observation(LongSessionOutcome::Below);
+            return (observation(LongSessionOutcome::Below), None);
         }
-        let fits = |upstream: usize| {
+        let fits = |state: &State, upstream: usize| {
             let Some(capacity) = self.capacity(upstream) else {
                 return true;
             };
-            let others: u64 = state.residents[upstream]
-                .iter()
-                .filter(|resident| !resident.continued_by(fingerprints))
-                .map(|resident| resident.tokens)
-                .sum();
-            others.saturating_add(estimated) <= capacity
+            state.fits(upstream, capacity, fingerprints, estimated, None)
         };
         let Some(&chosen) = decision.candidates.first() else {
-            return observation(LongSessionOutcome::Fits);
+            return (observation(LongSessionOutcome::Fits), None);
         };
-        if fits(chosen) {
-            return observation(LongSessionOutcome::Fits);
-        }
-        let serving = |upstream: usize| {
-            decision
+        let (outcome, placed) = if fits(&state, chosen) {
+            (LongSessionOutcome::Fits, chosen)
+        } else {
+            let serving = |upstream: usize| {
+                decision
+                    .candidate_state
+                    .iter()
+                    .any(|candidate| candidate.index == upstream && candidate.healthy)
+            };
+            // Candidate state is in score order, so the first fitting serving
+            // replica is the best-ranked alternative.
+            let alternative = decision
                 .candidate_state
                 .iter()
-                .any(|candidate| candidate.index == upstream && candidate.healthy)
+                .map(|candidate| candidate.index)
+                .find(|&upstream| {
+                    upstream != chosen
+                        && decision.candidates.contains(&upstream)
+                        && serving(upstream)
+                        && fits(&state, upstream)
+                });
+            match alternative {
+                Some(upstream) if decision.promote(upstream) => {
+                    (LongSessionOutcome::Moved, upstream)
+                }
+                _ => (LongSessionOutcome::AllCrowded, chosen),
+            }
         };
-        // Candidate state is in score order, so the first fitting serving
-        // replica is the best-ranked alternative.
-        let alternative = decision
-            .candidate_state
-            .iter()
-            .map(|candidate| candidate.index)
-            .find(|&upstream| {
-                upstream != chosen
-                    && decision.candidates.contains(&upstream)
-                    && serving(upstream)
-                    && fits(upstream)
+        let guard = state
+            .reserve(placed, fingerprints, estimated)
+            .map(|id| LongSessionGuard {
+                state: Arc::clone(&self.state),
+                id: Some(id),
+                upstream: placed,
+                tokens: estimated,
             });
-        match alternative {
-            Some(upstream) if decision.promote(upstream) => observation(LongSessionOutcome::Moved),
-            _ => observation(LongSessionOutcome::AllCrowded),
-        }
+        (observation(outcome), guard)
+    }
+
+    /// Whether `upstream` can host this request without exceeding its KV pool
+    /// capacity alongside other resident and in-flight long conversations.
+    ///
+    /// Returns `true` for requests below the long-session threshold (`guard` is
+    /// `None`) and for upstreams without a configured capacity cap.
+    #[must_use]
+    pub fn fits_candidate(
+        &self,
+        upstream: usize,
+        fingerprints: &[u64],
+        guard: Option<&LongSessionGuard>,
+    ) -> bool {
+        let Some(guard) = guard else {
+            return true;
+        };
+        let Some(capacity) = self.capacity(upstream) else {
+            return true;
+        };
+        self.state
+            .lock()
+            .fits(upstream, capacity, fingerprints, guard.tokens, guard.id)
     }
 
     /// Records a completed generation and returns index blocks that the
@@ -325,13 +513,33 @@ impl LongSessions {
         cached_tokens: Option<u64>,
         now: Instant,
     ) -> Vec<Evicted> {
+        self.finish_served(upstream, fingerprints, prompt_tokens, cached_tokens, now, None)
+    }
+
+    /// Records a completed generation while atomically releasing its in-flight
+    /// reservation under the same lock so concurrent placements see neither a
+    /// brief gap nor double-counting.
+    pub fn finish_served(
+        &self,
+        upstream: usize,
+        fingerprints: &[u64],
+        prompt_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        now: Instant,
+        mut guard: Option<LongSessionGuard>,
+    ) -> Vec<Evicted> {
+        let mut state = self.state.lock();
+        if let Some(guard) = guard.as_mut()
+            && let Some(id) = guard.id.take()
+        {
+            state.release_reservation(id);
+        }
         let Some(prompt) = prompt_tokens else {
             return Vec::new();
         };
         if !self.config.enabled() || fingerprints.is_empty() {
             return Vec::new();
         }
-        let mut state = self.state.lock();
         if upstream >= state.residents.len() {
             return Vec::new();
         }
@@ -890,5 +1098,104 @@ mod tests {
             now,
         );
         assert_eq!(same_model.estimated_ktokens, 125);
+    }
+
+    #[test]
+    fn concurrent_cold_launches_spread_via_inflight_reservations() {
+        let sessions = sessions(2);
+        let now = Instant::now();
+        // Two distinct ~300k-token conversations arrive simultaneously while
+        // neither has completed yet.
+        let a = chain(1, 25, 600);
+        let b = chain(2, 25, 600);
+
+        let mut first = decision(&[0, 1], &[true, true]);
+        let (obs_a, guard_a) = sessions.place_guarded(&mut first, &a, now);
+        assert_eq!(obs_a.outcome, "fits");
+        assert_eq!(first.candidates[0], 0);
+        assert!(guard_a.is_some());
+
+        let mut second = decision(&[0, 1], &[true, true]);
+        let (obs_b, guard_b) = sessions.place_guarded(&mut second, &b, now);
+        assert_eq!(obs_b.outcome, "moved");
+        assert_eq!(second.candidates[0], 1);
+        assert!(guard_b.is_some());
+
+        // B must not be pulled back onto replica 0 while A's reservation is live.
+        assert!(!sessions.fits_candidate(0, &b, guard_b.as_ref()));
+        assert!(sessions.fits_candidate(1, &b, guard_b.as_ref()));
+
+        // Dropping A's guard frees replica 0 for a subsequent arrival.
+        drop(guard_a);
+        let c = chain(3, 25, 600);
+        let mut third = decision(&[0, 1], &[true, true]);
+        let (obs_c, _guard_c) = sessions.place_guarded(&mut third, &c, now);
+        assert_eq!(obs_c.outcome, "fits");
+        assert_eq!(third.candidates[0], 0);
+        drop(guard_b);
+    }
+
+    #[test]
+    fn retargeting_a_guard_moves_its_capacity_reservation() {
+        let sessions = sessions(2);
+        let now = Instant::now();
+        let a = chain(1, 25, 600);
+        let b = chain(2, 25, 600);
+
+        let mut first = decision(&[0, 1], &[true, true]);
+        let (_, mut guard_a) = sessions.place_guarded(&mut first, &a, now);
+        assert_eq!(first.candidates[0], 0);
+
+        // Failover moves A onto replica 1; replica 0 is now free and replica 1
+        // holds A's reservation.
+        guard_a.as_mut().unwrap().retarget(1);
+        let mut second = decision(&[1, 0], &[true, true]);
+        let (obs_b, guard_b) = sessions.place_guarded(&mut second, &b, now);
+        assert_eq!(obs_b.outcome, "moved");
+        assert_eq!(second.candidates[0], 0);
+        assert!(!sessions.fits_candidate(1, &b, guard_b.as_ref()));
+        assert!(sessions.fits_candidate(0, &b, guard_b.as_ref()));
+        drop(guard_a);
+        assert!(sessions.fits_candidate(1, &b, guard_b.as_ref()));
+        drop(guard_b);
+    }
+
+    #[test]
+    fn inflight_continuation_does_not_double_count_resident_and_finish_served_is_atomic() {
+        let sessions = LongSessions::new(
+            LongSessionConfig {
+                threshold_tokens: 100_000,
+                capacity_tokens: vec![Some(500_000); 2],
+                ttl: Duration::from_mins(30),
+            },
+            2,
+            1024,
+        );
+        let now = Instant::now();
+        // A (200k) is already resident on replica 0.
+        let a1 = chain(1, 25, 400);
+        sessions.served(0, &a1, Some(200_000), Some(0), now);
+
+        // A's next turn (210k) is placed on replica 0 with an in-flight guard.
+        let a2 = chain(1, 25, 410);
+        let mut turn2 = decision(&[0, 1], &[true, true]);
+        let (obs, guard_a2) = sessions.place_guarded(&mut turn2, &a2, now);
+        assert_eq!(obs.outcome, "fits");
+        assert_eq!(turn2.candidates[0], 0);
+
+        // A second conversation B (~200k) must still fit beside A (210k + 200k <= 500k),
+        // rather than double-counting resident A1 (200k) + in-flight A2 (210k).
+        let b = chain(2, 25, 400);
+        let mut routed_b = decision(&[0, 1], &[true, true]);
+        let (obs_b, guard_b) = sessions.place_guarded(&mut routed_b, &b, now);
+        assert_eq!(obs_b.outcome, "fits");
+        assert_eq!(routed_b.candidates[0], 0);
+        drop(guard_b);
+
+        // Completing A2 via finish_served releases its reservation and updates
+        // its resident record atomically.
+        sessions.finish_served(0, &a2, Some(210_000), Some(200_000), now, guard_a2);
+        assert!(sessions.state.lock().reservations.is_empty());
+        assert_eq!(sessions.resident_tokens(), vec![210_000, 0]);
     }
 }

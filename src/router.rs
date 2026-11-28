@@ -278,7 +278,7 @@ impl Decision {
         true
     }
 
-    /// Moves a serving candidate to the front, keeping the decision outcome.
+    /// Moves a serving candidate to the front and refreshes score-based outcomes.
     pub(crate) fn promote(&mut self, upstream: usize) -> bool {
         let Some(candidate_position) = self
             .candidates
@@ -308,6 +308,7 @@ impl Decision {
         self.overlap_blocks = selected.overlap_blocks;
         self.affinity_blocks = selected.affinity_blocks;
         self.load_units = selected.request_load_units;
+        self.refresh_scored_outcome();
         true
     }
 
@@ -487,12 +488,14 @@ fn peer_overlaps(
 /// replicas, where the trailing one is the floor), a candidate is credited the
 /// leader's capped overlap minus how far it trails the leader, so the
 /// difference between any two candidates is exactly what the lesser would
-/// recompute. A wider spread cannot keep every pairwise difference: the
-/// leader and the coldest peer still differ by exactly `cap`, and every
-/// candidate between them is credited in proportion to its position in that
-/// spread, rounded up. A warm peer that trails the leader by a full cap
-/// therefore still outranks a cold one, rather than both collapsing to zero
-/// and letting spillover from a busy leader recompute the shared prompt.
+/// recompute. When a cold replica widens the spread beyond `cap`, the leader
+/// still receives `lead.min(cap)` and the coldest peer receives `0`, while
+/// trailing warm peers keep exact deficit separation near the leader
+/// (`leader_credit - (lead - overlap)`) floored by a proportional warm-above-
+/// floor share bounded strictly below the leader (`<= cap / 2`). A strictly
+/// trailing peer therefore never ties the leader, trailing separation is
+/// preserved even when a cold replica joins the fleet, and a warm peer that
+/// trails the leader by a full cap still outranks a cold one.
 pub(crate) fn credited_affinity(
     basis: AffinityBasis,
     overlap: usize,
@@ -506,11 +509,24 @@ pub(crate) fn credited_affinity(
             let lead = peers.lead.max(overlap);
             let floor = peers.floor.min(overlap);
             let spread = lead - floor;
+            let leader_credit = lead.min(cap);
             if spread <= cap {
-                lead.min(cap).saturating_sub(lead - overlap)
+                leader_credit.saturating_sub(lead - overlap)
+            } else if overlap == lead {
+                leader_credit
+            } else if overlap == floor {
+                0
             } else {
-                let credit = (cap as u128 * (overlap - floor) as u128).div_ceil(spread as u128);
-                usize::try_from(credit).unwrap_or(cap).min(cap)
+                let from_leader = leader_credit.saturating_sub(lead - overlap);
+                let warm_cap = cap / 2;
+                let from_floor = usize::try_from(
+                    (warm_cap as u128 * (overlap - floor) as u128).div_ceil(spread as u128),
+                )
+                .unwrap_or(warm_cap)
+                .min(warm_cap);
+                from_leader
+                    .max(from_floor)
+                    .min(leader_credit.saturating_sub(1))
             }
         }
     }
@@ -896,8 +912,9 @@ impl Router {
         let localities = inner
             .states
             .iter()
-            .map(|state| {
-                if self.config.affinity == Affinity::Prefix {
+            .zip(&eligible)
+            .map(|(state, &is_eligible)| {
+                if is_eligible && self.config.affinity == Affinity::Prefix {
                     Locality::walk(
                         fingerprints,
                         |fingerprint| state.lru.peek(fingerprint).copied(),
@@ -2696,6 +2713,7 @@ mod tests {
         for lead in [0_usize, 1, 31, 32, 33, 64, 72, 500] {
             for floor in 0..=lead.min(80) {
                 let peers = PeerOverlap { floor, lead };
+                let leader_credit = lead.min(cap);
                 let mut previous = None;
                 for overlap in floor..=lead {
                     let credit = credited_affinity(AffinityBasis::Relative, overlap, peers, cap);
@@ -2706,18 +2724,24 @@ mod tests {
                     if overlap > floor && lead > 0 {
                         assert!(credit > 0, "warmer than the floor at {overlap}");
                     }
+                    if overlap < lead && lead > 0 {
+                        assert!(
+                            credit < leader_credit,
+                            "trailing peer must never tie leader: {floor}..{lead} at {overlap} got {credit}"
+                        );
+                    }
                     previous = Some(credit);
                 }
                 assert_eq!(
                     credited_affinity(AffinityBasis::Relative, lead, peers, cap),
-                    lead.min(cap)
+                    leader_credit
                 );
                 if lead - floor <= cap {
                     // Inside one cap every pairwise difference is exact.
                     for overlap in floor..=lead {
                         assert_eq!(
                             credited_affinity(AffinityBasis::Relative, overlap, peers, cap),
-                            lead.min(cap) - (lead - overlap)
+                            leader_credit - (lead - overlap)
                         );
                     }
                 } else {
@@ -2726,6 +2750,67 @@ mod tests {
                         0
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn relative_preserves_leader_advantage_with_cold_replicas() {
+        let cap = 32;
+        // [320, 311, 0]: trailing warm peer (311) must never round up to tie
+        // the leader (320) at cap=32, and preserves exact 9-block separation.
+        let peers = PeerOverlap {
+            floor: 0,
+            lead: 320,
+        };
+        let leader = credited_affinity(AffinityBasis::Relative, 320, peers, cap);
+        let warm = credited_affinity(AffinityBasis::Relative, 311, peers, cap);
+        let cold = credited_affinity(AffinityBasis::Relative, 0, peers, cap);
+        assert_eq!(leader, 32);
+        assert_eq!(warm, 23);
+        assert_eq!(cold, 0);
+        assert!(warm < leader);
+        assert!(warm > cold);
+
+        // [170, 160] vs [170, 160, 0]: introducing a cold replica must not
+        // collapse the 10-block separation between leader and warm peer.
+        let no_cold = PeerOverlap {
+            floor: 160,
+            lead: 170,
+        };
+        let with_cold = PeerOverlap {
+            floor: 0,
+            lead: 170,
+        };
+        let sep_without_cold = credited_affinity(AffinityBasis::Relative, 170, no_cold, cap)
+            - credited_affinity(AffinityBasis::Relative, 160, no_cold, cap);
+        let sep_with_cold = credited_affinity(AffinityBasis::Relative, 170, with_cold, cap)
+            - credited_affinity(AffinityBasis::Relative, 160, with_cold, cap);
+        assert_eq!(sep_without_cold, 10);
+        assert_eq!(sep_with_cold, 10);
+        assert!(credited_affinity(AffinityBasis::Relative, 160, with_cold, cap) > 0);
+        assert_eq!(
+            credited_affinity(AffinityBasis::Relative, 0, with_cold, cap),
+            0
+        );
+
+        // Edge case: small caps still keep leader > trailing and warm > floor when cap >= 2.
+        for small_cap in [1_usize, 2, 3] {
+            let wide = PeerOverlap {
+                floor: 0,
+                lead: 100,
+            };
+            let lead_c = credited_affinity(AffinityBasis::Relative, 100, wide, small_cap);
+            let trail_c = credited_affinity(AffinityBasis::Relative, 99, wide, small_cap);
+            let floor_c = credited_affinity(AffinityBasis::Relative, 0, wide, small_cap);
+            assert_eq!(lead_c, small_cap);
+            assert!(trail_c < lead_c, "cap={small_cap}");
+            assert_eq!(floor_c, 0);
+            if small_cap >= 2 {
+                assert!(
+                    credited_affinity(AffinityBasis::Relative, 1, wide, small_cap) >= 1,
+                    "cap={small_cap}"
+                );
             }
         }
     }
@@ -2997,6 +3082,50 @@ mod tests {
         assert_eq!(decision.candidates[0], 2);
         assert!(decision.restrict_to(&[true, false, false]));
         assert_eq!(decision.outcome, Outcome::Single);
+    }
+
+    #[test]
+    fn promote_refreshes_stale_score_outcome() {
+        let router = Arc::new(Router::new(fleet(3, AffinityBasis::Absolute)));
+        let chain = (1..=20).collect::<Vec<u64>>();
+        router.observe(0, &chain);
+        let mut decision = router.route_prepared(1, &chain);
+        assert_eq!(decision.candidates[0], 0);
+        assert_eq!(decision.outcome, Outcome::Overlap);
+
+        // Promoting a cold replica must not leave a stale Overlap outcome.
+        assert!(decision.promote(1));
+        assert_eq!(decision.candidates[0], 1);
+        assert_eq!(decision.overlap_blocks, 0);
+        assert_ne!(decision.outcome, Outcome::Overlap);
+        assert_eq!(decision.outcome, Outcome::Load);
+
+        // Promoting the warm replica back restores Overlap.
+        assert!(decision.promote(0));
+        assert_eq!(decision.overlap_blocks, 20);
+        assert_eq!(decision.outcome, Outcome::Overlap);
+
+        // Authority outcomes (StateAffinity, Exact) are preserved.
+        decision.outcome = Outcome::Exact;
+        assert!(decision.promote(1));
+        assert_eq!(decision.outcome, Outcome::Exact);
+    }
+
+    #[test]
+    fn route_eligible_skips_locality_walk_for_ineligible_upstreams() {
+        let router = Router::new(fleet(3, AffinityBasis::Absolute));
+        let chain = (1..=20).collect::<Vec<u64>>();
+        router.observe(0, &chain);
+        let (decision, _, _) = route_eligible_at(
+            &router,
+            &chain,
+            SpeculationPreference::Neutral,
+            &[false, true, true],
+        );
+        let ineligible = candidate(&decision, 0);
+        assert_eq!(ineligible.overlap_blocks, 0);
+        assert_eq!(ineligible.stale_blocks, 0);
+        assert!(ineligible.overlap_ages_ms.is_empty());
     }
 
     #[test]

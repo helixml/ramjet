@@ -273,10 +273,16 @@ pub struct IdleDrainPolicy {
     /// normally.
     idle_since_ms: Vec<u64>,
     last_activity_ms: u64,
+    last_tick_ms: u64,
     last_drain_transition_ms: Option<u64>,
     /// Warm-floor group of each upstream. Replicas serving different models
-    /// are not interchangeable, so the floor holds per group.
+    /// are not interchangeable, so the floor and utilization pressure hold
+    /// per group.
     groups: Vec<usize>,
+    /// Whether each upstream supports engine parking; an upstream whose engine
+    /// returns 404/405/501 for sleep endpoints is marked non-parkable so the
+    /// policy stops fencing it.
+    parkable: Vec<bool>,
 }
 
 impl IdleDrainPolicy {
@@ -294,8 +300,10 @@ impl IdleDrainPolicy {
             busy_since_ms: vec![now_ms; upstreams],
             idle_since_ms: vec![now_ms; upstreams],
             last_activity_ms: now_ms,
+            last_tick_ms: now_ms,
             last_drain_transition_ms: None,
             groups: vec![0; upstreams],
+            parkable: vec![true; upstreams],
         }
     }
 
@@ -321,6 +329,30 @@ impl IdleDrainPolicy {
         self.last_activity_ms = self.last_activity_ms.max(now_ms);
     }
 
+    /// Marks whether `upstream` can be parked by the engine actuator.
+    /// Marking an upstream non-parkable immediately restores it to `Warm` so
+    /// it is never left fenced.
+    pub fn set_parkable(&mut self, upstream: usize, parkable: bool) {
+        if let Some(slot) = self.parkable.get_mut(upstream) {
+            *slot = parkable;
+        }
+        if !parkable && let Some(state) = self.states.get_mut(upstream) {
+            *state = UpstreamDrainState::Warm;
+        }
+    }
+
+    /// Highest monotonic tick timestamp observed so far.
+    #[must_use]
+    pub fn last_tick_ms(&self) -> u64 {
+        self.last_tick_ms
+    }
+
+    /// Highest activity timestamp observed so far.
+    #[must_use]
+    pub fn last_activity_ms(&self) -> u64 {
+        self.last_activity_ms
+    }
+
     /// Current state of one upstream, if it exists.
     #[must_use]
     pub fn state(&self, upstream: usize) -> Option<UpstreamDrainState> {
@@ -333,6 +365,7 @@ impl IdleDrainPolicy {
     /// the slice is treated as unhealthy and busy, which is the conservative
     /// reading: it can neither be counted as warm nor be declared safe to stop.
     pub fn tick(&mut self, now_ms: u64, observations: &[UpstreamObservation]) -> IdleDrainDecision {
+        self.last_tick_ms = self.last_tick_ms.max(now_ms);
         let previous = self.states.clone();
 
         if !self.config.mode.enabled() {
@@ -384,34 +417,33 @@ impl IdleDrainPolicy {
 
     /// Releases individually quiet replicas while the fleet keeps serving.
     ///
-    /// Resume is evaluated first and, as everywhere else in this policy, is
-    /// not rate-limited. It cannot key on request arrival the way fleet-idle
-    /// release does: under this trigger requests never stop, so "any activity
-    /// resumes everything" would un-park on the very next tick. Load pressure
-    /// is the signal instead.
+    /// Resume and anti-flap load pressure are evaluated per warm-floor group
+    /// (`self.groups`) so unrelated models neither dilute each other's load
+    /// nor wake each other's idle replicas.
     fn advance_utilization(&mut self, now_ms: u64, observations: &[UpstreamObservation]) {
         self.promote_drained(now_ms, observations);
 
-        if self.load_per_serving_replica(observations) >= self.config.resume_load_per_replica {
-            self.states.fill(UpstreamDrainState::Warm);
+        // Resume any group whose serving replicas reached the resume load
+        // threshold. Only groups with fenced replicas that actually resume
+        // stamp the drain cooldown so an all-warm busy model does not suppress
+        // parking on an unrelated idle model.
+        let mut resumed_any = false;
+        for upstream in 0..self.states.len() {
+            let group = self.groups[upstream];
+            if self.states[upstream].fenced()
+                && self.group_load_per_serving_replica(group, observations)
+                    >= self.config.resume_load_per_replica
+            {
+                self.states[upstream] = UpstreamDrainState::Warm;
+                resumed_any = true;
+            }
+        }
+        if resumed_any {
             self.last_drain_transition_ms = Some(now_ms);
             return;
         }
 
-        let warm_serving = self.warm_serving_count(observations);
-        if warm_serving <= self.config.effective_min_warm() {
-            return;
-        }
         if !self.cooldown_elapsed(now_ms) {
-            return;
-        }
-        // Refuse a release that would immediately satisfy the resume
-        // condition. Without this the policy could park a replica and wake it
-        // on the next tick forever, which costs a full weight transfer each
-        // way and is strictly worse than never parking at all.
-        if self.projected_load_after_release(observations, warm_serving)
-            >= self.config.resume_load_per_replica
-        {
             return;
         }
         if let Some(target) = self.select_quietest(now_ms, observations) {
@@ -421,42 +453,61 @@ impl IdleDrainPolicy {
         }
     }
 
-    /// Mean in-flight requests across replicas that are actually serving.
+    /// Maximum per-group mean in-flight requests across serving replicas.
     ///
-    /// Parked replicas are excluded from both sides: they carry no work and
-    /// they are not available to absorb any, so including them would understate
-    /// the pressure on the replicas that remain.
+    /// In single-group fleets this is identical to fleet-wide mean inflight;
+    /// in multi-model fleets it reflects the hottest model group rather than
+    /// diluting pressure across unrelated models.
     fn load_per_serving_replica(&self, observations: &[UpstreamObservation]) -> usize {
-        let serving = self.warm_serving_count(observations);
+        self.groups
+            .iter()
+            .copied()
+            .map(|group| self.group_load_per_serving_replica(group, observations))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Mean in-flight requests across serving replicas in `group`.
+    fn group_load_per_serving_replica(
+        &self,
+        group: usize,
+        observations: &[UpstreamObservation],
+    ) -> usize {
+        let serving = self.group_serving_count_by_group(group, observations);
         if serving == 0 {
             return usize::MAX;
         }
-        self.serving_inflight(observations).div_ceil(serving)
+        self.group_serving_inflight(group, observations)
+            .div_ceil(serving)
     }
 
-    /// What the mean would become if one more replica were released.
-    fn projected_load_after_release(
+    /// What `group`'s mean load would become if one more replica were released.
+    fn group_projected_load_after_release(
         &self,
+        group: usize,
         observations: &[UpstreamObservation],
-        warm_serving: usize,
     ) -> usize {
-        let remaining = warm_serving.saturating_sub(1);
+        let remaining = self
+            .group_serving_count_by_group(group, observations)
+            .saturating_sub(1);
         if remaining == 0 {
             return usize::MAX;
         }
-        self.serving_inflight(observations).div_ceil(remaining)
+        self.group_serving_inflight(group, observations)
+            .div_ceil(remaining)
     }
 
-    fn serving_inflight(&self, observations: &[UpstreamObservation]) -> usize {
+    fn group_serving_inflight(&self, group: usize, observations: &[UpstreamObservation]) -> usize {
         (0..self.states.len())
-            .filter(|index| self.serving(*index, observations))
+            .filter(|index| self.groups[*index] == group && self.serving(*index, observations))
             .filter_map(|index| observations.get(index))
             .map(|observation| observation.inflight)
             .sum()
     }
 
     /// Picks the replica that has been quiet longest, and only if it is quiet
-    /// enough to qualify.
+    /// enough to qualify and releasing it keeps its model group below the
+    /// resume load threshold.
     ///
     /// This deliberately does not reuse [`Self::select_target`]. That helper
     /// picks the highest-indexed healthy replica, which is correct when the
@@ -470,9 +521,15 @@ impl IdleDrainPolicy {
             .iter()
             .enumerate()
             .filter(|(index, _)| {
-                self.serving(*index, observations)
+                let group = self.groups[*index];
+                self.parkable[*index]
+                    && self.serving(*index, observations)
                     && observations[*index].inflight == 0
                     && self.releasable(*index, observations)
+                    && self.group_load_per_serving_replica(group, observations)
+                        < self.config.resume_load_per_replica
+                    && self.group_projected_load_after_release(group, observations)
+                        < self.config.resume_load_per_replica
             })
             .map(|(index, _)| (index, now_ms.saturating_sub(self.idle_since_ms[index])))
             .filter(|(_, quiet_ms)| *quiet_ms >= threshold_ms)
@@ -603,12 +660,21 @@ impl IdleDrainPolicy {
                 .is_some_and(|observation| observation.healthy && observation.awake)
     }
 
-    /// Serving replicas in `upstream`'s warm-floor group.
-    fn group_serving_count(&self, upstream: usize, observations: &[UpstreamObservation]) -> usize {
+    /// Serving replicas in `group`.
+    fn group_serving_count_by_group(
+        &self,
+        group: usize,
+        observations: &[UpstreamObservation],
+    ) -> usize {
         (0..self.states.len())
-            .filter(|index| self.groups[*index] == self.groups[upstream])
+            .filter(|index| self.groups[*index] == group)
             .filter(|index| self.serving(*index, observations))
             .count()
+    }
+
+    /// Serving replicas in `upstream`'s warm-floor group.
+    fn group_serving_count(&self, upstream: usize, observations: &[UpstreamObservation]) -> usize {
+        self.group_serving_count_by_group(self.groups[upstream], observations)
     }
 
     /// Whether parking `upstream` keeps its group above the warm floor.
@@ -625,7 +691,9 @@ impl IdleDrainPolicy {
             .enumerate()
             .rev()
             .find(|(index, _)| {
-                self.serving(*index, observations) && self.releasable(*index, observations)
+                self.parkable[*index]
+                    && self.serving(*index, observations)
+                    && self.releasable(*index, observations)
             })
             .map(|(index, _)| index)
     }
@@ -947,6 +1015,56 @@ mod utilization_tests {
         // release must still refuse to park anything.
         let decision = policy.tick(910_000, &observations(&[0, 0, 0, 2]));
         assert_eq!(decision.desired_running(), 4);
+    }
+
+    #[test]
+    fn utilization_load_and_resume_are_evaluated_per_model_group() {
+        // Group 0: replicas 0, 1 (model A). Group 1: replicas 2, 3 (model B).
+        let mut policy = IdleDrainPolicy::new(node06_config(), 4, 0).with_groups(&[0, 0, 1, 1]);
+        let mut now = 310_000;
+        // Release one quiet replica from group 1, then one from group 0.
+        policy.tick(now, &observations(&[1, 0, 1, 0]));
+        assert_eq!(policy.state(3), Some(UpstreamDrainState::Draining));
+        now += 310_000;
+        policy.tick(now, &observations(&[1, 0, 1, 0]));
+        assert_eq!(policy.state(1), Some(UpstreamDrainState::Draining));
+        assert_eq!(policy.state(3), Some(UpstreamDrainState::Drained));
+
+        // Model A gets 4 inflight requests on its sole serving replica (replica 0).
+        // Fleet-wide average across 2 serving replicas (0 and 2) would be 4/2 = 2 < 4,
+        // which previously failed to wake replica 1! Per-group average for group 0 is
+        // 4/1 = 4 >= 4, so replica 1 must resume while group 1's replica 3 stays drained.
+        now += 1_000;
+        let decision = policy.tick(now, &observations(&[4, 0, 0, 0]));
+        assert_eq!(decision.upstreams[1].state, UpstreamDrainState::Warm);
+        assert_eq!(decision.upstreams[3].state, UpstreamDrainState::Drained);
+    }
+
+    #[test]
+    fn utilization_anti_flap_and_parking_work_per_model_group() {
+        // Group 0: replicas 0, 1 (model A) carrying 6 requests on replica 0 ->
+        // projected load after releasing replica 1 would be 6 >= 4 (must NOT release).
+        // Group 1: replicas 2, 3 (model B) completely idle -> MUST still be allowed
+        // to release replica 3 even though group 0 is busy.
+        let mut policy = IdleDrainPolicy::new(node06_config(), 4, 0).with_groups(&[0, 0, 1, 1]);
+        let decision = policy.tick(310_000, &observations(&[6, 0, 0, 0]));
+        assert_eq!(decision.upstreams[0].state, UpstreamDrainState::Warm);
+        assert_eq!(decision.upstreams[1].state, UpstreamDrainState::Warm);
+        assert_eq!(decision.upstreams[3].state, UpstreamDrainState::Draining);
+    }
+
+    #[test]
+    fn non_parkable_replicas_are_immediately_restored_and_never_reselected() {
+        let mut policy = IdleDrainPolicy::new(node06_config(), 2, 0);
+        let decision = policy.tick(310_000, &observations(&[1, 0]));
+        assert_eq!(decision.upstreams[1].state, UpstreamDrainState::Draining);
+
+        policy.set_parkable(1, false);
+        assert_eq!(policy.state(1), Some(UpstreamDrainState::Warm));
+
+        let decision = policy.tick(900_000, &observations(&[1, 0]));
+        assert_eq!(decision.upstreams[1].state, UpstreamDrainState::Warm);
+        assert!(!decision.upstreams[1].fenced);
     }
 }
 

@@ -38,7 +38,7 @@ use crate::{
         MAX_PROMETHEUS_BYTES, Observation, ParseFailure, WindowOutcome, parse_prometheus,
     },
     dspark_guard_store::{DsparkGuardStore, DsparkGuardStorePolicy},
-    engine_park::{ParkAction, ParkState, plan as plan_parking},
+    engine_park::{ParkAction, ParkState, plan_with_slots as plan_parking},
     exact_route_inventory::ExactRouteInventory,
     exact_shadow::ExactRouteSnapshot,
     idle_drain::{
@@ -47,7 +47,7 @@ use crate::{
     journal::{RouteAnnotations, RouteJournal},
     kv_consumer::SharedFencedInventory,
     long_prompt_lane::{self, LongPromptLaneOutcome},
-    long_session::{LongSessionObservation, LongSessions},
+    long_session::{LongSessionGuard, LongSessionObservation, LongSessions},
     metrics::Metrics,
     prefix_single_flight::{
         FlightScope, PrefixSingleFlight, PrefixSingleFlightConfig, PrefixSingleFlightGuard,
@@ -230,6 +230,26 @@ struct IdleDrainState {
     /// returns, and routing must respect the engine's real state rather than
     /// the intent.
     park: Mutex<Vec<ParkState>>,
+    /// Replicas that have ever offloaded weights to host RAM in their
+    /// container lifetime (vLLM level-1 sleep retains host memory on wake).
+    allocated_slots: Mutex<Vec<bool>>,
+    /// Replicas whose engine returned 404/405/501 for sleep endpoints.
+    sleep_unsupported: Mutex<Vec<bool>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParkActuationOutcome {
+    State(ParkState),
+    Unsupported,
+}
+
+impl ParkActuationOutcome {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::State(state) => state.label(),
+            Self::Unsupported => "unsupported",
+        }
+    }
 }
 
 impl IdleDrainState {
@@ -1044,6 +1064,8 @@ impl Proxy {
                 origin,
                 fenced: Mutex::new(vec![false; config.upstreams.len()]),
                 park: Mutex::new(vec![ParkState::Awake; config.upstreams.len()]),
+                allocated_slots: Mutex::new(vec![false; config.upstreams.len()]),
+                sleep_unsupported: Mutex::new(vec![false; config.upstreams.len()]),
             }
         });
         let upstream_liveness = (0..config.upstreams.len())
@@ -1554,17 +1576,6 @@ impl Proxy {
             &self.inner.config.route_long_prompt_upstreams,
             self.inner.config.route_long_prompt_sharing,
         );
-        // Keep conversations that each fill most of a replica's KV pool apart.
-        // Like the lane, this only reorders the model's own serving replicas.
-        let long_session = if endpoint == Endpoint::Other {
-            LongSessionObservation::off()
-        } else {
-            self.inner.long_sessions.place(
-                &mut approximate_decision,
-                &prepared.fingerprints,
-                std::time::Instant::now(),
-            )
-        };
         self.inner
             .metrics
             .route_speculation_profile
@@ -1620,8 +1631,22 @@ impl Proxy {
         } else {
             prepared.fingerprints
         };
+        // Keep conversations that each fill most of a replica's KV pool apart.
+        // Run after exact pre-routing (so exact placement cannot pull a long
+        // conversation onto a crowded replica) and hold an in-flight guard so
+        // concurrent cold launches spread across replicas; PrefixSingleFlight
+        // filters against this guard so it cannot undo anti-crowding.
+        let (long_session, mut long_session_guard) = if endpoint == Endpoint::Other {
+            (LongSessionObservation::off(), None)
+        } else {
+            self.inner.long_sessions.place_guarded(
+                &mut decision,
+                &fingerprints,
+                std::time::Instant::now(),
+            )
+        };
         let (prefix_single_flight, mut prefix_single_flight_guard) =
-            self.inner.prefix_single_flight.route(
+            self.inner.prefix_single_flight.route_filtered(
                 FlightScope::new(
                     configured_model,
                     requested_profile.label(),
@@ -1629,14 +1654,26 @@ impl Proxy {
                 ),
                 &fingerprints,
                 &mut decision,
+                |target| {
+                    self.inner.long_sessions.fits_candidate(
+                        target,
+                        &fingerprints,
+                        long_session_guard.as_ref(),
+                    )
+                },
             );
         // State ownership is stronger than speculative-profile, exact-prefix,
-        // and concurrent-prefix preferences. Apply it last so none of those
-        // optional routing layers can move a saved-state request away from the
-        // only replica known to own it.
+        // long-session, and concurrent-prefix preferences. Apply it last so
+        // none of those optional routing layers can move a saved-state request
+        // away from the only replica known to own it.
         self.inner
             .decision_state_affinity
             .route(state_request, &mut decision);
+        if let Some(guard) = long_session_guard.as_mut()
+            && let Some(&chosen) = decision.candidates.first()
+        {
+            guard.retarget(chosen);
+        }
         self.inner
             .metrics
             .route_prefix_single_flight
@@ -1774,6 +1811,9 @@ impl Proxy {
             // moved the leader, and followers arriving during its prefill must
             // join the replica that is actually warming the prefix.
             if let Some(guard) = prefix_single_flight_guard.as_mut() {
+                guard.retarget(candidate);
+            }
+            if let Some(guard) = long_session_guard.as_mut() {
                 guard.retarget(candidate);
             }
             if failing_open {
@@ -1954,6 +1994,7 @@ impl Proxy {
                     load_guard,
                     inflight_guard,
                     prefix_single_flight_guard,
+                    long_session_guard,
                     journal_sequence,
                     request_id,
                     started,
@@ -1987,7 +2028,8 @@ impl Proxy {
         decode_load_units: usize,
         mut load_guard: RoutedLoad,
         _inflight_guard: InflightGuard,
-        _prefix_single_flight_guard: Option<PrefixSingleFlightGuard>,
+        mut prefix_single_flight_guard: Option<PrefixSingleFlightGuard>,
+        mut long_session_guard: Option<LongSessionGuard>,
         journal_sequence: Option<u64>,
         request_id: Option<String>,
         started: Instant,
@@ -2027,6 +2069,12 @@ impl Proxy {
                         feed_sse_chunk(&mut usage, &mut parse_buffer, &chunk);
                         if usage.generated && first_token.is_none() {
                             first_token = Some(received);
+                            if status == StatusCode::OK
+                                && endpoint.is_generation()
+                                && let Some(guard) = prefix_single_flight_guard.as_mut()
+                            {
+                                guard.mark_warm();
+                            }
                             if self.inner.config.route_phase_aware_load {
                                 // A generated token is the local, protocol-visible proof that
                                 // prompt prefill has completed. Retain the bounded decode
@@ -2092,6 +2140,9 @@ impl Proxy {
                     .observe(ttft.as_secs_f64());
             }
             if status == StatusCode::OK && endpoint.is_generation() {
+                if let Some(guard) = prefix_single_flight_guard.as_mut() {
+                    guard.mark_warm();
+                }
                 self.record_usage(
                     endpoint_label,
                     upstream,
@@ -2102,7 +2153,12 @@ impl Proxy {
                 self.inner
                     .router
                     .observe_served(upstream, &fingerprints, new_kv_tokens(&usage));
-                self.observe_long_session(upstream, &fingerprints, &usage);
+                self.observe_long_session(
+                    upstream,
+                    &fingerprints,
+                    &usage,
+                    long_session_guard.take(),
+                );
                 if tokenizer_selected && let Some(route_snapshot) = exact_route_snapshot {
                     self.inner.tokenizer.submit(
                         endpoint,
@@ -2670,10 +2726,12 @@ impl Proxy {
 
     fn record_upstream_request(&self, upstream: usize, status: StatusCode) {
         self.count_upstream_request(upstream, status);
-        // A server error is how both a shedding engine and a broken one answer,
-        // so it is not admitted as liveness evidence. Anything the engine
-        // generated itself is.
-        if !status.is_server_error() {
+        // Only a 2xx response is serving-success evidence: 5xx indicates a
+        // shedding or failing engine, and 4xx (e.g. 400/401/404/429 or a
+        // model-mismatch 404) does not prove the engine can serve valid
+        // inference traffic and must not restore an unhealthy replica or
+        // bypass warmup admission.
+        if status.is_success() {
             self.note_upstream_serving_success(upstream);
         }
     }
@@ -2712,7 +2770,13 @@ impl Proxy {
 
     /// Records a completed long conversation and drops the prefix-index blocks
     /// of conversations the KV capacity model now considers evicted.
-    fn observe_long_session(&self, upstream: usize, fingerprints: &[u64], usage: &Accumulator) {
+    fn observe_long_session(
+        &self,
+        upstream: usize,
+        fingerprints: &[u64],
+        usage: &Accumulator,
+        guard: Option<LongSessionGuard>,
+    ) {
         let tokens = |value: Option<f64>| {
             value
                 .filter(|value| value.is_finite() && *value >= 0.0)
@@ -2722,12 +2786,13 @@ impl Proxy {
                     tokens
                 })
         };
-        let evicted = self.inner.long_sessions.served(
+        let evicted = self.inner.long_sessions.finish_served(
             upstream,
             fingerprints,
             tokens(usage.prompt),
             tokens(usage.cached),
             std::time::Instant::now(),
+            guard,
         );
         for evicted in &evicted {
             self.inner.router.forget(
@@ -2834,8 +2899,9 @@ impl Proxy {
     /// the next evaluation.
     fn observe_idle_drain_activity(&self) {
         if let Some(state) = self.inner.idle_drain.as_ref() {
-            let now_ms = state.now_ms();
-            state.policy.lock().observe_activity(now_ms);
+            let mut policy = state.policy.lock();
+            let now_ms = state.now_ms().max(policy.last_tick_ms());
+            policy.observe_activity(now_ms);
         }
     }
 
@@ -2887,13 +2953,103 @@ impl Proxy {
         self.inner.long_sessions.invalidate(upstream);
     }
 
+    /// Applies completed park actuation results to local park state, lifetime
+    /// slot tracking, unsupported-endpoint tracking, cache invalidation, and
+    /// telemetry.
+    fn apply_park_results(
+        &self,
+        state: &IdleDrainState,
+        results: Vec<(usize, ParkAction, ParkActuationOutcome)>,
+    ) {
+        let mut cache_invalidations = Vec::new();
+        let mut unsupported_upstreams = Vec::new();
+        let mut records = Vec::with_capacity(results.len());
+        {
+            let mut park = state.park.lock();
+            let mut allocated = state.allocated_slots.lock();
+            let mut unsupported = state.sleep_unsupported.lock();
+            for (upstream, action, outcome) in results {
+                match outcome {
+                    ParkActuationOutcome::State(next_state) => {
+                        park[upstream] = next_state;
+                        if next_state == ParkState::Parked {
+                            allocated[upstream] = true;
+                        }
+                        // Any issued sleep may have taken effect even if its
+                        // response was lost, and a reconciliation that finds
+                        // the engine asleep proves its KV cache is gone.
+                        if action == ParkAction::Sleep || next_state == ParkState::Parked {
+                            cache_invalidations.push(upstream);
+                        }
+                    }
+                    ParkActuationOutcome::Unsupported => {
+                        park[upstream] = ParkState::Awake;
+                        unsupported[upstream] = true;
+                        unsupported_upstreams.push(upstream);
+                    }
+                }
+                records.push((upstream, action, outcome));
+            }
+        }
+        for upstream in cache_invalidations {
+            self.invalidate_engine_cache(upstream);
+        }
+        if !unsupported_upstreams.is_empty() {
+            let mut policy = state.policy.lock();
+            for upstream in unsupported_upstreams {
+                policy.set_parkable(upstream, false);
+            }
+        }
+        for (upstream, action, outcome) in records {
+            let label = self.upstream_label(upstream);
+            self.inner
+                .metrics
+                .engine_park_actions
+                .with_label_values(&[&label, action.label(), outcome.label()])
+                .inc();
+            if outcome == ParkActuationOutcome::Unsupported {
+                tracing::warn!(
+                    upstream,
+                    action = action.label(),
+                    "engine sleep endpoint unsupported; leaving replica awake and non-parkable"
+                );
+            } else {
+                tracing::info!(
+                    upstream,
+                    action = action.label(),
+                    state = outcome.label(),
+                    level = self.inner.config.engine_park.level.label(),
+                    "engine park actuation"
+                );
+            }
+        }
+    }
+
+    /// Re-evaluates the idle-drain policy with fresh observations and a
+    /// monotonic clock after an async actuation pass, and publishes both the
+    /// fresh decision and park state.
+    fn refresh_idle_drain_after_actuation(&self, state: &IdleDrainState) -> IdleDrainDecision {
+        let observations = self.idle_drain_observations();
+        let decision = {
+            let mut policy = state.policy.lock();
+            let now_ms = state
+                .now_ms()
+                .max(policy.last_tick_ms())
+                .max(policy.last_activity_ms());
+            policy.tick(now_ms, &observations)
+        };
+        self.publish_idle_drain(&decision);
+        self.publish_park_state();
+        decision
+    }
+
     /// Converges each engine onto the policy's intent with vLLM sleep mode.
     ///
     /// Actuations run concurrently because a wake is a host-to-device copy of
     /// the whole model and a sleep is not instant either; serialising them
     /// would make a fleet-wide resume take the sum of its transfers. They are
     /// still bounded: one action per upstream per round, and the plan itself
-    /// caps how many replicas may hold offloaded weights at once.
+    /// caps how many distinct replicas may ever allocate host-RAM offload slots.
     async fn converge_engine_parking(&self, decision: &IdleDrainDecision) {
         let config = self.inner.config.engine_park;
         // Observe advances the state machine and publishes intent, but must
@@ -2905,15 +3061,19 @@ impl Proxy {
             return;
         };
         let actions = {
-            let park = state.park.lock();
-            plan_parking(&decision.upstreams, &park, &config)
-        };
-
-        // Publish the in-flight state before issuing anything. A sleep that is
-        // about to be sent must already fence its replica, because the engine
-        // may act on it before this process learns the call succeeded.
-        {
             let mut park = state.park.lock();
+            let allocated = state.allocated_slots.lock();
+            let unsupported = state.sleep_unsupported.lock();
+            let actions = plan_parking(
+                &decision.upstreams,
+                &park,
+                &allocated,
+                &unsupported,
+                &config,
+            );
+            // Publish the in-flight state before issuing anything. A sleep that
+            // is about to be sent must already fence its replica, because the
+            // engine may act on it before this process learns the call succeeded.
             for (upstream, action) in actions.iter().enumerate() {
                 match action {
                     Some(ParkAction::Sleep) => park[upstream] = ParkState::Parking,
@@ -2921,7 +3081,8 @@ impl Proxy {
                     Some(ParkAction::Reconcile) | None => {}
                 }
             }
-        }
+            actions
+        };
         self.apply_park_fences(decision);
         self.publish_park_state();
 
@@ -2937,45 +3098,64 @@ impl Proxy {
             return;
         }
         let results = futures::future::join_all(pending).await;
+        self.apply_park_results(state, results);
 
-        {
+        // Re-evaluate idle-drain with fresh observations rather than re-applying
+        // the stale pre-await `decision`: activity or health changes may have
+        // arrived while sleep/wake calls were in flight.
+        let fresh_decision = self.refresh_idle_drain_after_actuation(state);
+
+        // If traffic arrived while a replica was going to sleep, issue one
+        // bounded follow-up wake pass immediately rather than leaving the
+        // replica parked until the next idle-drain interval.
+        let wakes = {
             let mut park = state.park.lock();
-            for (upstream, action, outcome) in results {
-                park[upstream] = outcome;
-                // Any issued sleep may have taken effect even if its response
-                // was lost, and a reconciliation that finds the engine asleep
-                // proves its KV cache is gone.
-                if action == ParkAction::Sleep || outcome == ParkState::Parked {
-                    self.invalidate_engine_cache(upstream);
+            let allocated = state.allocated_slots.lock();
+            let unsupported = state.sleep_unsupported.lock();
+            let planned = plan_parking(
+                &fresh_decision.upstreams,
+                &park,
+                &allocated,
+                &unsupported,
+                &config,
+            );
+            let mut wakes = Vec::new();
+            for (upstream, action) in planned.into_iter().enumerate() {
+                if action == Some(ParkAction::Wake) {
+                    park[upstream] = ParkState::Waking;
+                    wakes.push(upstream);
                 }
-                let label = self.upstream_label(upstream);
-                self.inner
-                    .metrics
-                    .engine_park_actions
-                    .with_label_values(&[&label, action.label(), outcome.label()])
-                    .inc();
-                tracing::info!(
-                    upstream,
-                    action = action.label(),
-                    state = outcome.label(),
-                    level = self.inner.config.engine_park.level.label(),
-                    "engine park actuation"
-                );
             }
+            wakes
+        };
+        if wakes.is_empty() {
+            return;
         }
-        self.apply_park_fences(decision);
+        self.apply_park_fences(&fresh_decision);
         self.publish_park_state();
+
+        let wake_results = futures::future::join_all(wakes.into_iter().map(|upstream| async move {
+            (
+                upstream,
+                ParkAction::Wake,
+                self.actuate_park(upstream, ParkAction::Wake).await,
+            )
+        }))
+        .await;
+        self.apply_park_results(state, wake_results);
+        let _ = self.refresh_idle_drain_after_actuation(state);
     }
 
     /// Issues one actuation and reports the resulting believed state.
     ///
     /// A failure never propagates: the engine is still serving, and losing the
     /// ability to park an idle replica is an optimisation regression, not a
-    /// serving one. The replica is left [`ParkState::Unknown`], which fences
-    /// it and schedules a reconciliation rather than guessing.
-    async fn actuate_park(&self, upstream: usize, action: ParkAction) -> ParkState {
+    /// serving one. HTTP 404/405/501 signals an engine without sleep mode
+    /// support ([`ParkActuationOutcome::Unsupported`]); ambiguous or transient
+    /// errors leave the replica [`ParkState::Unknown`] until reconciled.
+    async fn actuate_park(&self, upstream: usize, action: ParkAction) -> ParkActuationOutcome {
         let Some(base) = self.inner.config.upstreams.get(upstream) else {
-            return ParkState::Unknown;
+            return ParkActuationOutcome::State(ParkState::Unknown);
         };
         let level = self.inner.config.engine_park.level.wire();
         let (path, success) = match action {
@@ -2984,7 +3164,7 @@ impl Proxy {
             ParkAction::Reconcile => ("is_sleeping".to_owned(), ParkState::Awake),
         };
         let Ok(url) = base.join(&path) else {
-            return ParkState::Unknown;
+            return ParkActuationOutcome::State(ParkState::Unknown);
         };
         let started = Instant::now();
         let mut request = match action {
@@ -3005,31 +3185,37 @@ impl Proxy {
             .observe(started.elapsed().as_secs_f64());
 
         let Ok(response) = response else {
-            return ParkState::Unknown;
+            return ParkActuationOutcome::State(ParkState::Unknown);
         };
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return ParkActuationOutcome::Unsupported;
+        }
         if !response.status().is_success() {
-            return ParkState::Unknown;
+            return ParkActuationOutcome::State(ParkState::Unknown);
         }
         if action != ParkAction::Reconcile {
-            return success;
+            return ParkActuationOutcome::State(success);
         }
         // `/is_sleeping` is the only call that reports rather than commands,
         // so it is the only one whose body decides the state. The body is a
         // single boolean field; anything larger than the probe bound is not
         // that response and is not worth buffering from the request path.
         let Ok(bytes) = response.bytes().await else {
-            return ParkState::Unknown;
+            return ParkActuationOutcome::State(ParkState::Unknown);
         };
         if bytes.len() > MAX_PROBE_BODY {
-            return ParkState::Unknown;
+            return ParkActuationOutcome::State(ParkState::Unknown);
         }
         match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(body) => match body.get("is_sleeping").and_then(serde_json::Value::as_bool) {
-                Some(true) => ParkState::Parked,
-                Some(false) => ParkState::Awake,
-                None => ParkState::Unknown,
+                Some(true) => ParkActuationOutcome::State(ParkState::Parked),
+                Some(false) => ParkActuationOutcome::State(ParkState::Awake),
+                None => ParkActuationOutcome::State(ParkState::Unknown),
             },
-            Err(_) => ParkState::Unknown,
+            Err(_) => ParkActuationOutcome::State(ParkState::Unknown),
         }
     }
 
@@ -6595,7 +6781,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(proxy.serve(request).await.status(), StatusCode::OK);
-        assert_eq!(seen.lock().unwrap()["messages"][0]["content"], "ab");
+        assert_eq!(seen.lock().unwrap()["messages"][0]["content"], "a\nb");
         task.abort();
     }
 
@@ -9648,5 +9834,395 @@ mod tests {
             "the skip does not mask the failure that caused the failover"
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn long_session_anti_crowding_is_not_defeated_by_prefix_single_flight_on_concurrent_cold_launches()
+    {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let held_first = Arc::new(AtomicBool::new(false));
+        let up0_calls = Arc::new(AtomicUsize::new(0));
+        let up1_calls = Arc::new(AtomicUsize::new(0));
+
+        let make_app = |calls: Arc<AtomicUsize>| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let held_first = Arc::clone(&held_first);
+            AxumRouter::new().fallback(any(move || {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let held_first = Arc::clone(&held_first);
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    let hold = held_first
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok();
+                    if hold {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"id":"ok","usage":{"prompt_tokens":300000,"completion_tokens":8}}"#,
+                        ))
+                        .unwrap()
+                }
+            }))
+        };
+        let (u0, t0) = start_upstream(make_app(Arc::clone(&up0_calls))).await;
+        let (u1, t1) = start_upstream(make_app(Arc::clone(&up1_calls))).await;
+        let joined = format!("{u0},{u1}");
+        let config = Config::from_lookup(|key| match key {
+            "RJ_UPSTREAM" => Some(joined.clone()),
+            "RJ_ROUTE_LONG_SESSION_TOKENS" => Some("100000".to_owned()),
+            "RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS" => Some("500000,500000".to_owned()),
+            "RJ_ROUTE_PREFIX_SINGLE_FLIGHT_MODE" => Some("prefer".to_owned()),
+            "RJ_ROUTE_PREFIX_SINGLE_FLIGHT_MIN_BLOCKS" => Some("2".to_owned()),
+            "RJ_ROUTE_PREFIX_SINGLE_FLIGHT_MAX_LOAD_DELTA" => Some("8".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let proxy = proxy_for_config(config, Arc::from([]));
+
+        // Two distinct ~300k-token conversations (~1.25 MiB each -> ~610 blocks
+        // -> ~312k default estimated tokens, so two together exceed 500k)
+        // sharing an identical leading system prompt so PrefixSingleFlight
+        // sees the exact same flight key.
+        let shared_prefix = "system prompt block ".repeat(600);
+        let body_a = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": shared_prefix},
+                {"role": "user", "content": "conversation-alpha ".repeat(65_000)}
+            ]
+        })
+        .to_string();
+        let body_b = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": shared_prefix},
+                {"role": "user", "content": "conversation-beta ".repeat(65_000)}
+            ]
+        })
+        .to_string();
+
+        let proxy_a = proxy.clone();
+        let task_a = tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .body(Body::from(body_a))
+                .unwrap();
+            let resp = proxy_a.serve(req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let upstream = resp.headers()["x-ramjet-upstream"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let _ = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            upstream
+        });
+
+        // Wait until conversation A is in flight on whichever replica it chose.
+        entered.notified().await;
+
+        // While A is still in flight (not yet recorded as resident), send
+        // conversation B. LongSessions' in-flight reservation must spread B
+        // to the other replica, and PrefixSingleFlight must NOT pull B back
+        // onto A's crowded replica.
+        let req_b = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .body(Body::from(body_b))
+            .unwrap();
+        let resp_b = proxy.serve(req_b).await;
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let upstream_b = resp_b.headers()["x-ramjet-upstream"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = to_bytes(resp_b.into_body(), 1 << 20).await.unwrap();
+
+        release.notify_one();
+        let upstream_a = task_a.await.unwrap();
+        assert_ne!(
+            upstream_a, upstream_b,
+            "concurrent cold 300k conversations must spread across replicas instead of co-locating"
+        );
+        assert_eq!(up0_calls.load(Ordering::Acquire), 1);
+        assert_eq!(up1_calls.load(Ordering::Acquire), 1);
+        t0.abort();
+        t1.abort();
+    }
+
+    #[tokio::test]
+    async fn client_4xx_does_not_restore_unhealthy_replica_or_bypass_warmup() {
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let upstream = AxumRouter::new().fallback(any(move || async move {
+                (
+                    status,
+                    [("content-type", "application/json")],
+                    r#"{"error":"client error"}"#,
+                )
+            }));
+            let (url, task) = start_upstream(upstream).await;
+            let proxy = proxy_for(&[url]);
+            proxy.publish_upstream_health(0, false);
+            assert!(!proxy.router().state(0).unwrap().3);
+
+            let response = proxy
+                .serve(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/chat/completions")
+                        .body(Body::from(
+                            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), status);
+            let _ = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            tokio::task::yield_now().await;
+
+            assert!(
+                !proxy.router().state(0).unwrap().3,
+                "status {status} must not restore an unhealthy replica"
+            );
+            assert!(
+                !proxy.probe_failure_is_starvation(0, "timeout"),
+                "status {status} must not record serving-success liveness"
+            );
+            task.abort();
+        }
+
+        // Warmup admission must also stay closed after 4xx and only open on 2xx.
+        let config = Config::from_lookup(|key| match key {
+            "RJ_UPSTREAM" => Some("http://a:8000".to_owned()),
+            "RJ_UPSTREAM_WARMUP_SUCCESSES" => Some("2".to_owned()),
+            "RJ_UPSTREAM_WARMUP_WINDOW_SECONDS" => Some("60".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let proxy = proxy_for_config(config, Arc::from([]));
+        proxy.publish_probed_upstream_health(0, false);
+        assert!(!proxy.router().state(0).unwrap().3);
+        proxy.record_upstream_request(0, StatusCode::NOT_FOUND);
+        proxy.record_upstream_request(0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            !proxy.router().state(0).unwrap().3,
+            "4xx must not bypass warmup admission"
+        );
+        proxy.record_upstream_request(0, StatusCode::OK);
+        assert!(
+            proxy.router().state(0).unwrap().3,
+            "200 OK serving evidence should admit the replica"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_sleep_and_reconcile_endpoints_leave_replica_awake_and_unparkable() {
+        for unsupported_status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::NOT_IMPLEMENTED,
+        ] {
+            let first = SleepyEngine::default();
+            let app_unsupported = AxumRouter::new()
+                .route(
+                    "/sleep",
+                    axum::routing::post(move || async move { unsupported_status }),
+                )
+                .route(
+                    "/is_sleeping",
+                    axum::routing::get(move || async move { unsupported_status }),
+                );
+            let (a, task_a) = start_upstream(first.router()).await;
+            let (b, task_b) = start_upstream(app_unsupported).await;
+            let proxy = idle_drain_proxy(&[a, b], "drain");
+
+            // Seed cache locality on replica 1 so we verify unsupported /sleep
+            // does NOT discard its cache model.
+            let body = long_chat(8);
+            let fingerprints = proxy.inner.router.fingerprints(body.as_bytes());
+            proxy.inner.router.observe(1, &fingerprints);
+
+            advance_and_converge(&proxy, 61_000).await;
+            advance_and_converge(&proxy, 63_000).await;
+
+            assert_eq!(
+                park_states(&proxy)[1],
+                ParkState::Awake,
+                "{unsupported_status} on /sleep must not trap replica in Unknown"
+            );
+            assert!(
+                !proxy.inner.router.drained(1),
+                "{unsupported_status} on /sleep must unfence replica 1"
+            );
+            assert!(
+                proxy.inner.router.route(body.as_bytes()).overlap_blocks > 0,
+                "{unsupported_status} on /sleep must not invalidate replica 1's cache"
+            );
+
+            // Subsequent idle ticks must never re-fence replica 1 either.
+            advance_and_converge(&proxy, 300_000).await;
+            assert!(!proxy.inner.router.drained(1));
+            assert_eq!(park_states(&proxy)[1], ParkState::Awake);
+
+            // Also verify Reconcile hitting 404/405/501 on /is_sleeping clears
+            // a previously Unknown replica back to Awake and unfenced.
+            {
+                let state = proxy.inner.idle_drain.as_ref().unwrap();
+                state.sleep_unsupported.lock()[1] = false;
+                state.park.lock()[1] = ParkState::Unknown;
+            }
+            advance_and_converge(&proxy, 400_000).await;
+            assert_eq!(park_states(&proxy)[1], ParkState::Awake);
+            assert!(!proxy.inner.router.drained(1));
+
+            task_a.abort();
+            task_b.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_arriving_mid_sleep_triggers_immediate_follow_up_wake() {
+        let sleep_entered = Arc::new(tokio::sync::Notify::new());
+        let sleep_release = Arc::new(tokio::sync::Notify::new());
+        let wake_calls = Arc::new(AtomicU64::new(0));
+        let sleeping = Arc::new(AtomicBool::new(false));
+
+        let se = Arc::clone(&sleep_entered);
+        let sr = Arc::clone(&sleep_release);
+        let s_flag = Arc::clone(&sleeping);
+        let wc = Arc::clone(&wake_calls);
+        let w_flag = Arc::clone(&sleeping);
+        let q_flag = Arc::clone(&sleeping);
+        let slow_sleep_app = AxumRouter::new()
+            .route(
+                "/sleep",
+                axum::routing::post(move || {
+                    let se = Arc::clone(&se);
+                    let sr = Arc::clone(&sr);
+                    let s_flag = Arc::clone(&s_flag);
+                    async move {
+                        se.notify_one();
+                        sr.notified().await;
+                        s_flag.store(true, Ordering::Release);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/wake_up",
+                axum::routing::post(move || {
+                    let wc = Arc::clone(&wc);
+                    let w_flag = Arc::clone(&w_flag);
+                    async move {
+                        wc.fetch_add(1, Ordering::AcqRel);
+                        w_flag.store(false, Ordering::Release);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/is_sleeping",
+                axum::routing::get(move || {
+                    let q_flag = Arc::clone(&q_flag);
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "is_sleeping": q_flag.load(Ordering::Acquire),
+                        }))
+                    }
+                }),
+            );
+
+        let first = SleepyEngine::default();
+        let (a, task_a) = start_upstream(first.router()).await;
+        let (b, task_b) = start_upstream(slow_sleep_app).await;
+        let proxy = idle_drain_proxy(&[a, b], "drain");
+
+        // Drain replica 1, then start sleeping it while activity arrives mid-flight.
+        advance_and_converge(&proxy, 61_000).await;
+        let proxy_bg = proxy.clone();
+        let converge_task = tokio::spawn(async move {
+            advance_and_converge(&proxy_bg, 63_000).await;
+        });
+
+        sleep_entered.notified().await;
+        // Traffic arrives while POST /sleep is awaiting on replica 1.
+        observe_idle_drain_activity_at(&proxy, 63_100);
+        sleep_release.notify_one();
+        converge_task.await.unwrap();
+
+        assert_eq!(
+            wake_calls.load(Ordering::Acquire),
+            1,
+            "activity arriving during sleep must trigger an immediate follow-up wake"
+        );
+        assert_eq!(park_states(&proxy)[1], ParkState::Awake);
+        assert!(
+            !proxy.inner.router.drained(1),
+            "replica 1 must be unfenced after follow-up wake completes"
+        );
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn lifetime_max_parked_prevents_parking_second_replica_after_first_woke() {
+        let e0 = SleepyEngine::default();
+        let e1 = SleepyEngine::default();
+        let e2 = SleepyEngine::default();
+        let (u0, t0) = start_upstream(e0.router()).await;
+        let (u1, t1) = start_upstream(e1.router()).await;
+        let (u2, t2) = start_upstream(e2.router()).await;
+        let joined = format!("{u0},{u1},{u2}");
+        let config = Config::from_lookup(|key| match key {
+            "RJ_UPSTREAM" => Some(joined.clone()),
+            "RJ_IDLE_DRAIN_MODE" => Some("drain".to_owned()),
+            "RJ_IDLE_DRAIN_IDLE_AFTER_SECONDS" | "RJ_IDLE_DRAIN_COOLDOWN_SECONDS" => {
+                Some("60".to_owned())
+            }
+            "RJ_IDLE_DRAIN_GRACE_SECONDS" => Some("1".to_owned()),
+            "RJ_ENGINE_PARK_MAX_PARKED" => Some("1".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let proxy = proxy_for_config(config, Arc::from([]));
+
+        // Replica 2 sleeps first (consuming the sole lifetime host-RAM slot).
+        advance_and_converge(&proxy, 61_000).await;
+        advance_and_converge(&proxy, 63_000).await;
+        assert_eq!(e2.sleep_calls.load(Ordering::Acquire), 1);
+        assert_eq!(park_states(&proxy)[2], ParkState::Parked);
+
+        // Activity wakes replica 2 back to Awake.
+        observe_idle_drain_activity_at(&proxy, 64_000);
+        advance_and_converge(&proxy, 64_100).await;
+        assert_eq!(park_states(&proxy)[2], ParkState::Awake);
+        assert_eq!(e2.wake_calls.load(Ordering::Acquire), 1);
+
+        // Now mark replica 2 unhealthy so the policy selects replica 1 to drain
+        // during the next idle window. Because replica 2 already allocated the
+        // sole lifetime host-RAM slot, replica 1 must NOT be slept.
+        proxy.publish_upstream_health(2, false);
+        advance_and_converge(&proxy, 200_000).await;
+        advance_and_converge(&proxy, 202_000).await;
+        assert_eq!(
+            e1.sleep_calls.load(Ordering::Acquire),
+            0,
+            "brand-new replica must not allocate a second lifetime host-RAM park slot"
+        );
+        assert_eq!(park_states(&proxy)[1], ParkState::Awake);
+        t0.abort();
+        t1.abort();
+        t2.abort();
     }
 }

@@ -246,6 +246,27 @@ pub fn plan(
     states: &[ParkState],
     config: &EngineParkConfig,
 ) -> Vec<Option<ParkAction>> {
+    plan_with_slots(intents, states, &[], &[], config)
+}
+
+/// Like [`plan`], additionally accounting for:
+///
+/// * `allocated_slots`: replicas that have already offloaded weights to host
+///   RAM at least once in their container lifetime. vLLM level-1 sleep retains
+///   that host memory after wake, so `config.max_parked` bounds the number of
+///   distinct replicas that may *ever* allocate a slot: re-parking a replica
+///   with `allocated_slots[u] == true` is free, whereas parking a brand-new
+///   replica requires `allocated_count < config.max_parked`.
+/// * `sleep_unsupported`: replicas whose engine returned `404`/`405`/`501` for
+///   sleep endpoints; neither `Sleep` nor `Reconcile` is planned for them.
+#[must_use]
+pub fn plan_with_slots(
+    intents: &[UpstreamIntent],
+    states: &[ParkState],
+    allocated_slots: &[bool],
+    sleep_unsupported: &[bool],
+    config: &EngineParkConfig,
+) -> Vec<Option<ParkAction>> {
     let mut actions = vec![None; intents.len()];
     if !config.actuator.actuates() {
         return actions;
@@ -258,11 +279,12 @@ pub fn plan(
         let Some(state) = states.get(upstream).copied() else {
             continue;
         };
+        let unsupported = sleep_unsupported.get(upstream).copied().unwrap_or(false);
         // An unknown replica is reconciled whatever the intent: it holds a
         // park slot until its real state is observed, so leaving it unknown
         // while the policy wants it parked would leak that slot forever.
         actions[upstream] = match state {
-            ParkState::Unknown => Some(ParkAction::Reconcile),
+            ParkState::Unknown if !unsupported => Some(ParkAction::Reconcile),
             ParkState::Parked | ParkState::Parking if intent.desired_running => {
                 Some(ParkAction::Wake)
             }
@@ -270,11 +292,16 @@ pub fn plan(
         };
     }
 
-    // Park only what remains within the cap, counting replicas already parked
-    // or mid-sleep so concurrent rounds cannot oversubscribe host memory.
-    let mut occupied = states
-        .iter()
-        .filter(|state| state.occupies_park_slot())
+    // Park only what remains within the lifetime cap: count every replica that
+    // currently occupies a slot OR has previously allocated one in this
+    // container's lifetime.
+    let mut occupied = (0..states.len().max(allocated_slots.len()))
+        .filter(|&upstream| {
+            states
+                .get(upstream)
+                .is_some_and(|state| state.occupies_park_slot())
+                || allocated_slots.get(upstream).copied().unwrap_or(false)
+        })
         .count();
     for (upstream, intent) in intents.iter().enumerate() {
         if actions[upstream].is_some() {
@@ -283,14 +310,23 @@ pub fn plan(
         let Some(state) = states.get(upstream).copied() else {
             continue;
         };
+        if sleep_unsupported.get(upstream).copied().unwrap_or(false) {
+            continue;
+        }
         if intent.desired_running || !intent.safe_to_stop || state != ParkState::Awake {
             continue;
         }
-        if occupied >= config.max_parked {
+        if config.max_parked == 0 {
+            continue;
+        }
+        let already_allocated = allocated_slots.get(upstream).copied().unwrap_or(false);
+        if !already_allocated && occupied >= config.max_parked {
             continue;
         }
         actions[upstream] = Some(ParkAction::Sleep);
-        occupied += 1;
+        if !already_allocated {
+            occupied += 1;
+        }
     }
 
     actions
@@ -483,5 +519,44 @@ mod tests {
     fn sleep_levels_map_to_the_documented_vllm_wire_values() {
         assert_eq!(SleepLevel::Offload.wire(), 1);
         assert_eq!(SleepLevel::Discard.wire(), 2);
+    }
+
+    #[test]
+    fn lifetime_cap_blocks_parking_a_new_replica_after_another_woke_but_reparking_same_is_free() {
+        // Replica 0 previously slept and woke (allocated_slots[0] == true).
+        // With max_parked == 1, replica 1 must NOT allocate a second host-RAM
+        // slot even though replica 0 is currently Awake.
+        let intents = [intent(true, false), intent(false, true)];
+        let states = [ParkState::Awake, ParkState::Awake];
+        let allocated = [true, false];
+        assert_eq!(
+            plan_with_slots(&intents, &states, &allocated, &[], &config(1)),
+            vec![None, None]
+        );
+
+        // Re-parking replica 0 itself is free because its host-RAM slot is
+        // already accounted for.
+        let intents_repark = [intent(false, true), intent(false, true)];
+        assert_eq!(
+            plan_with_slots(&intents_repark, &states, &allocated, &[], &config(1)),
+            vec![Some(ParkAction::Sleep), None]
+        );
+
+        // max_parked == 0 disables parking even for previously allocated slots.
+        assert_eq!(
+            plan_with_slots(&intents_repark, &states, &allocated, &[], &config(0)),
+            vec![None, None]
+        );
+    }
+
+    #[test]
+    fn sleep_unsupported_skips_sleep_and_reconcile() {
+        let intents = [intent(false, true), intent(false, true)];
+        let states = [ParkState::Awake, ParkState::Unknown];
+        let unsupported = [true, true];
+        assert_eq!(
+            plan_with_slots(&intents, &states, &[], &unsupported, &config(2)),
+            vec![None, None]
+        );
     }
 }
