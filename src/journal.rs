@@ -21,7 +21,8 @@ use crate::{
 const VERSION: u8 = 15;
 
 pub struct RouteJournal {
-    enabled: bool,
+    writer: Option<std::sync::mpsc::SyncSender<String>>,
+    dropped: AtomicU64,
     sequence: AtomicU64,
 }
 
@@ -110,7 +111,17 @@ impl RouteJournal {
     #[must_use]
     pub fn new(enabled: bool) -> Self {
         Self {
-            enabled,
+            writer: enabled.then(|| {
+                let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(256);
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    for line in receiver {
+                        let _ = writeln!(std::io::stderr().lock(), "{line}");
+                    }
+                });
+                sender
+            }),
+            dropped: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
         }
     }
@@ -124,7 +135,7 @@ impl RouteJournal {
         config: &Config,
         annotations: RouteAnnotations,
     ) -> Option<u64> {
-        if !self.enabled || endpoint == "other" {
+        if self.writer.is_none() || endpoint == "other" {
             return None;
         }
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
@@ -137,7 +148,7 @@ impl RouteJournal {
             config,
             annotations,
         );
-        emit(&record);
+        self.emit(&record);
         Some(sequence)
     }
 
@@ -203,7 +214,7 @@ impl RouteJournal {
         response_bytes: usize,
         usage: &Accumulator,
     ) {
-        let Some(sequence) = sequence.filter(|_| self.enabled) else {
+        let Some(sequence) = sequence.filter(|_| self.writer.is_some()) else {
             return;
         };
         let record = FinishRecord {
@@ -224,7 +235,7 @@ impl RouteJournal {
             cached_tokens: usage.cached,
             completion_tokens: usage.completion,
         };
-        emit(&record);
+        self.emit(&record);
     }
 }
 
@@ -239,12 +250,16 @@ fn unix_millis() -> u128 {
         .as_millis()
 }
 
-fn emit(record: &impl Serialize) {
-    match serde_json::to_string(record) {
-        // Keep this literal line protocol compatible with route_replay.py.
-        // Structured tracing would JSON-escape the record into a message field.
-        Ok(encoded) => eprintln!("[route_journal] {encoded}"),
-        Err(error) => eprintln!("[route_journal_error] {error}"),
+impl RouteJournal {
+    fn emit(&self, record: &impl Serialize) {
+        let Some(writer) = &self.writer else { return };
+        let line = match serde_json::to_string(record) {
+            Ok(encoded) => format!("[route_journal] {encoded}"),
+            Err(error) => format!("[route_journal_error] {error}"),
+        };
+        if writer.try_send(line).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -260,6 +275,19 @@ mod tests {
         session_affinity::{SessionAffinityObservation, SessionAffinityOutcome},
         shims::Endpoint,
     };
+
+    #[test]
+    fn congested_writer_counts_drops() {
+        let (writer, _reader) = std::sync::mpsc::sync_channel(1);
+        let journal = RouteJournal {
+            writer: Some(writer),
+            sequence: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        };
+        journal.emit(&1);
+        journal.emit(&2);
+        assert_eq!(journal.dropped.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)] // One record exercises the complete field surface.

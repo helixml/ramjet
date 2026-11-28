@@ -210,7 +210,7 @@ async fn wait_for_actor(
 ) {
     timeout_at(Instant::now() + Duration::from_secs(2), async {
         loop {
-            if condition(&publication.lock()) {
+            if condition(&publication.read()) {
                 return;
             }
             tokio::task::yield_now().await;
@@ -274,7 +274,7 @@ fn event_payload(events: Vec<Value>) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn absolute_deadline_after_publication_revokes_owner() {
+async fn bootstrap_deadline_preserves_publication_until_disconnect() {
     let (router, mut companion) = UnixStream::pair().unwrap();
     let consumer = consumer_for(&router);
     let publication = Arc::clone(consumer.publication());
@@ -296,22 +296,33 @@ async fn absolute_deadline_after_publication_revokes_owner() {
             ))
             .await
             .unwrap();
+        companion
+            .write_all(&tail(
+                challenge,
+                GENERATION,
+                TailFrameType::Identity,
+                2,
+                0,
+                0,
+                b"",
+            ))
+            .await
+            .unwrap();
         pending::<()>().await;
     });
 
-    let error = consumer
-        .consume(
-            router,
-            CHALLENGE_A,
-            Instant::now() + Duration::from_millis(80),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(error, SnapshotConsumerError::Timeout));
-    assert_eq!(error.reason(), "timeout");
-    assert!(publication.lock().published_index().is_none());
-    assert_eq!(publication.lock().session_count(), 0);
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let session =
+        tokio::spawn(async move { consumer.consume(router, CHALLENGE_A, deadline).await });
+    wait_for_actor(&publication, |actor| actor.published_index().is_some()).await;
+    tokio::time::sleep_until(deadline + Duration::from_millis(10)).await;
+    assert!(publication.read().published_index().is_some());
     companion_task.abort();
+    assert!(matches!(
+        session.await.unwrap(),
+        Err(SnapshotConsumerError::Disconnected)
+    ));
+    assert!(publication.read().published_index().is_none());
 }
 
 #[tokio::test]
@@ -335,7 +346,7 @@ async fn oversized_snapshot_prefix_is_rejected_before_body_read() {
         error,
         SnapshotConsumerError::Session(SnapshotSessionError::ResponseFrameTooLarge)
     ));
-    assert_eq!(publication.lock().session_count(), 0);
+    assert_eq!(publication.read().session_count(), 0);
     companion_task.abort();
 }
 
@@ -385,7 +396,7 @@ async fn oversized_tail_prefix_is_rejected_before_payload_read_and_revokes() {
         SnapshotConsumerError::Tail(TailWireError::FrameTooLarge)
     ));
     companion_task.await.unwrap();
-    assert!(publication.lock().published_index().is_none());
+    assert!(publication.read().published_index().is_none());
 }
 
 #[tokio::test]
@@ -447,7 +458,7 @@ async fn truncated_snapshot_and_tail_frames_fail_closed() {
         SnapshotConsumerError::Truncated
     ));
     companion_task.await.unwrap();
-    assert!(publication.lock().published_index().is_none());
+    assert!(publication.read().published_index().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -479,8 +490,8 @@ async fn cancelling_large_blocking_build_releases_actor_immediately() {
     wait_for_actor(&publication, |actor| actor.session_count() == 1).await;
     consume_task.abort();
     assert!(consume_task.await.unwrap_err().is_cancelled());
-    assert_eq!(publication.lock().session_count(), 0);
-    assert!(publication.lock().published_index().is_none());
+    assert_eq!(publication.read().session_count(), 0);
+    assert!(publication.read().published_index().is_none());
     companion_task.abort();
 }
 
@@ -546,7 +557,7 @@ async fn same_identity_replacement_preserves_then_atomically_replaces_publicatio
     wait_for_actor(&publication, |actor| actor.session_count() == 2).await;
     assert!(
         publication
-            .lock()
+            .read()
             .published_index()
             .is_some_and(|index| index_matches(index, &[1, 2], 2))
     );
@@ -563,7 +574,7 @@ async fn same_identity_replacement_preserves_then_atomically_replaces_publicatio
     incumbent_task.await.unwrap();
     assert!(
         publication
-            .lock()
+            .read()
             .published_index()
             .is_some_and(|index| index_matches(index, &[3, 4], 2))
     );
@@ -571,7 +582,7 @@ async fn same_identity_replacement_preserves_then_atomically_replaces_publicatio
     close_b_tx.send(()).unwrap();
     assert_disconnected(consume_b).await;
     candidate_task.await.unwrap();
-    assert!(publication.lock().published_index().is_none());
+    assert!(publication.read().published_index().is_none());
 }
 
 #[tokio::test]
@@ -649,11 +660,11 @@ async fn generation_rollover_revokes_old_identity_before_republication() {
     close_a_tx.send(()).unwrap();
     assert_disconnected(consume_a).await;
     incumbent_task.await.unwrap();
-    assert!(publication.lock().published_index().is_some());
+    assert!(publication.read().published_index().is_some());
     close_b_tx.send(()).unwrap();
     assert_disconnected(consume_b).await;
     successor_task.await.unwrap();
-    assert!(publication.lock().published_index().is_none());
+    assert!(publication.read().published_index().is_none());
 }
 
 #[tokio::test]

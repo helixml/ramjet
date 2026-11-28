@@ -1,5 +1,9 @@
+import contextlib
+import io
 import json
+import os
 import pathlib
+import types
 import unittest
 from unittest import mock
 
@@ -14,12 +18,15 @@ from agentbench import (
     benchmark_exit_status,
     bounded_finish_reason_counts,
     bounded_route_counts,
+    command_run,
     fetch_speculation_snapshot,
     load_cases,
     main,
     parser,
     run_exit_status,
     speculation_expected_enabled,
+    tool_result_messages,
+    turn_record,
     validate_case,
     validate_choice_results,
     validate_result,
@@ -564,6 +571,163 @@ class AgentBenchTest(unittest.TestCase):
             "gpu_count",
         ):
             self.assertIn(field, readme)
+
+    def test_delta_with_both_reasoning_fields_is_not_double_counted(self):
+        assembly = Assembly()
+        assembly.feed(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "reasoning_content": "step 1",
+                            "reasoning": "step 1",
+                        },
+                    }
+                ]
+            },
+            observed_at=1.0,
+        )
+        assembly.feed(
+            {"choices": [{"index": 0, "delta": {"reasoning": " step 2"}}]},
+            observed_at=1.1,
+        )
+        self.assertEqual(assembly.result()["reasoning_content"], "step 1 step 2")
+
+    def test_mean_itl_handles_multiple_choices_without_dividing_by_n(self):
+        assembly = Assembly()
+        # Two concurrent choices, each producing 6 tokens over 0.5s (0.1s ITL).
+        for step in range(6):
+            t = 10.0 + step * 0.1
+            assembly.feed({"choices": [{"index": 0, "delta": {"content": "a"}}]}, t)
+            assembly.feed({"choices": [{"index": 1, "delta": {"content": "b"}}]}, t)
+        assembly.feed({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 12}})
+        _, record = turn_record(
+            case({"mode": "text"}),
+            0,
+            0,
+            {"mode": "text"},
+            {"stream": True, "max_tokens": 32},
+            assembly,
+            "0",
+            (9.9, 10.0, 10.5),
+        )
+        self.assertEqual(record["mean_itl_ms"], 100.0)
+        self.assertEqual(record["stream_event_gap_ms_median"], 100.0)
+
+    def test_argument_values_distinguish_bool_from_int(self):
+        result = {
+            "content": "",
+            "reasoning_content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "name": "cfg",
+                    "arguments": json.dumps({"flag": 1, "count": False}),
+                }
+            ],
+            "finish_reason": "tool_calls",
+            "usage": {},
+        }
+        errors = validate_result(
+            case({"argument_values": {"flag": True, "count": 0}}),
+            result,
+        )
+        self.assertIn("argument flag has unexpected value", errors)
+        self.assertIn("argument count has unexpected value", errors)
+
+    def test_bounded_route_counts_supports_multi_replica_ordinals(self):
+        counts = bounded_route_counts(
+            [
+                {"route": "0"},
+                {"route": "2"},
+                {"route": "7"},
+                {"route": None},
+                {"route": "02"},
+                {"route": "128"},
+                {"route": "unexpected"},
+            ]
+        )
+        self.assertEqual(
+            counts,
+            {"0": 1, "1": 0, "2": 1, "7": 1, "missing": 1, "other": 3},
+        )
+
+    def test_tool_result_messages_preserves_reasoning_content(self):
+        messages = tool_result_messages(
+            {
+                "content": "",
+                "reasoning_content": "Let me inspect the cluster.",
+                "tool_calls": [
+                    {"id": "call_1", "name": "status", "arguments": "{}"}
+                ],
+            },
+            {"status": '{"ok": true}'},
+        )
+        self.assertEqual(
+            messages[0]["reasoning_content"], "Let me inspect the cluster."
+        )
+
+    @mock.patch("agentbench.fetch_speculation_snapshot", return_value=None)
+    @mock.patch("agentbench.load_metadata", return_value={"gpu_count": 8})
+    @mock.patch("agentbench.execute_case")
+    @mock.patch("agentbench.load_cases")
+    def test_warmup_uses_distinct_salt_from_measured_run(
+        self, mock_load, mock_execute, _meta, _snap
+    ):
+        mock_load.return_value = [case({"mode": "text"})]
+        seen_systems = []
+
+        def _fake_execute(_base, _model, _token, prepared_case, *_rest):
+            seen_systems.append(prepared_case["request"]["messages"][0]["content"])
+            return [
+                {
+                    "ok": True,
+                    "case": "fixture",
+                    "turn": 0,
+                    "repetition": 0,
+                    "route": "0",
+                    "finish_reason": "stop",
+                    "prompt_tokens": 10,
+                    "cached_tokens": 0,
+                    "completion_tokens": 5,
+                    "ttft_ms": 10.0,
+                    "mean_itl_ms": 2.0,
+                    "wall_ms": 20.0,
+                }
+            ]
+
+        mock_execute.side_effect = _fake_execute
+        args = types.SimpleNamespace(
+            base="http://invalid",
+            model="model",
+            corpus=pathlib.Path("corpus.jsonl"),
+            metadata_json=pathlib.Path("metadata.json"),
+            case=None,
+            salt="measured-salt",
+            prefix_kib=0,
+            reasoning_effort=None,
+            max_output_tokens=None,
+            thinking=None,
+            profile="deterministic",
+            seed=7,
+            warmup=True,
+            concurrency=1,
+            timeout=10,
+            repetitions=1,
+            engine_metrics=[],
+            speculation="optional",
+            require_reconciled_speculation=False,
+            label="test",
+            report_protocol_failures=False,
+        )
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"BENCH_TOKEN": "tok"}), contextlib.redirect_stdout(out):
+            status = command_run(args)
+        self.assertEqual(status, 0)
+        self.assertEqual(len(seen_systems), 2)
+        self.assertNotEqual(seen_systems[0], seen_systems[1])
 
 
 if __name__ == "__main__":

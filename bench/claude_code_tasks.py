@@ -242,7 +242,8 @@ def run_bounded(cmd, *, cwd, env, timeout):
             except subprocess.TimeoutExpired:
                 stdout, stderr = b"", b""
     finally:
-        signal_group(proc.pid, signal.SIGKILL)
+        if proc.poll() is None:
+            signal_group(proc.pid, signal.SIGKILL)
         PROCESS_GROUPS.discard(proc.pid)
     return proc.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace"), timed_out
 
@@ -347,27 +348,37 @@ def command_validate(args):
     return 0 if ok == len(records) and not problems else 1
 
 
+def _extract_result_object(candidate):
+    if isinstance(candidate, list):
+        return next(
+            (item for item in reversed(candidate) if isinstance(item, dict) and item.get("type") == "result"),
+            None,
+        )
+    if isinstance(candidate, dict) and candidate.get("type") == "result":
+        return candidate
+    return None
+
+
 def parse_claude_result(stdout):
     """Find the final ``{"type": "result"}`` object in claude's JSON output."""
     text = stdout.strip()
-    candidates = []
     try:
-        candidates.append(json.loads(text))
+        found = _extract_result_object(json.loads(text))
+        if found is not None:
+            return found
     except ValueError:
-        for line in reversed(text.splitlines()):
-            try:
-                candidates.append(json.loads(line))
-            except ValueError:
-                continue
-            break
-    for candidate in candidates:
-        if isinstance(candidate, list):
-            candidate = next(
-                (item for item in reversed(candidate) if isinstance(item, dict) and item.get("type") == "result"),
-                None,
-            )
-        if isinstance(candidate, dict) and candidate.get("type") == "result":
-            return candidate
+        pass
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            candidate = json.loads(line)
+        except ValueError:
+            continue
+        found = _extract_result_object(candidate)
+        if found is not None:
+            return found
     return None
 
 
@@ -455,9 +466,18 @@ def prepare_workspace(task_id, workspace, env):
 
 def workspace_changes(workspace, base, env):
     """Files changed since the initial commit (committed or not) and the diff."""
-    git(workspace, "add", "-A", env=env)
-    names = git(workspace, "diff", "--cached", "--name-only", base, env=env).split()
-    diff = git(workspace, "diff", "--cached", base, env=env) if names else ""
+    try:
+        git(workspace, "add", "-A", env=env)
+        names = [
+            line
+            for line in git(
+                workspace, "diff", "--cached", "--name-only", base, env=env
+            ).splitlines()
+            if line
+        ]
+        diff = git(workspace, "diff", "--cached", base, env=env) if names else ""
+    except subprocess.CalledProcessError:
+        return [], ""
     return names, diff
 
 

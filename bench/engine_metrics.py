@@ -48,9 +48,14 @@ WORKLOAD_COUNTERS = (
 )
 
 
+_PROM_LABELS = r'\{((?:[^"}\n]|"(?:\\.|[^"\\\n])*")*)\}'
+_PROM_VALUE = r'([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?[Ii][Nn][Ff]|[Nn][Aa][Nn])'
+_PROM_TIMESTAMP = r'(?:\s+[+-]?\d+(?:\.\d+)?)?\s*$'
+
+
 def metric_value(body, name, required_labels=None):
     matches = re.findall(
-        r"^" + re.escape(name) + r"(?:\{([^\n}]*)\})?\s+([0-9.eE+-]+)$",
+        r"^" + re.escape(name) + r"(?:" + _PROM_LABELS + r")?\s+" + _PROM_VALUE + _PROM_TIMESTAMP,
         body,
         re.MULTILINE,
     )
@@ -77,7 +82,7 @@ def fetch(url, timeout=10):
 def position_values(body, name=SPEC_POSITION_COUNTER):
     """Return summed speculative counters keyed by bounded integer position."""
     matches = re.findall(
-        r"^" + re.escape(name) + r"\{([^\n}]*)\}\s+([0-9.eE+-]+)$",
+        r"^" + re.escape(name) + _PROM_LABELS + r"\s+" + _PROM_VALUE + _PROM_TIMESTAMP,
         body,
         re.MULTILINE,
     )
@@ -340,7 +345,7 @@ def cache_usage(
 class PeakSampler:
     """Poll low-cardinality engine gauges during one benchmark cell."""
 
-    def __init__(self, url, interval=0.02):
+    def __init__(self, url, interval=0.25):
         self.url = url
         self.interval = interval
         self.peaks = {key: None for key in GAUGES}

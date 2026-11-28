@@ -2,7 +2,7 @@
 //!
 //! [`SnapshotSupervisor`](crate::snapshot_supervisor) owns admission and
 //! shutdown cancellation. This handler owns one absolute snapshot-phase budget
-//! and a resettable tail-idle budget. It verifies the peer before reading
+//! and a per-frame tail write deadline. It verifies the peer before reading
 //! protocol bytes, authenticates the client hello, starts a bounded live-tail
 //! subscription before snapshot construction, and writes a length-framed
 //! snapshot followed by authenticated tail frames. Source callbacks return
@@ -458,9 +458,8 @@ impl SnapshotProducer {
     ///
     /// The snapshot timeout is one absolute budget covering hello, source
     /// build, authentication, and response write. After that response is sent,
-    /// each received-and-written tail frame resets the tail-idle budget. A
-    /// single blocked tail write is therefore also bounded by the idle budget;
-    /// regular progress may keep a healthy session alive indefinitely.
+    /// quiet tails send authenticated identity frames. Each tail write must
+    /// complete within the configured idle budget.
     ///
     /// # Errors
     ///
@@ -593,10 +592,11 @@ impl SnapshotProducer {
         tail_key: TailSessionKey,
         mut state: TailWriteState,
     ) -> Result<(), SnapshotProducerError> {
+        let keepalive_interval = (self.config.tail_idle_timeout / 3).clamp(
+            std::time::Duration::from_nanos(1),
+            std::time::Duration::from_secs(10),
+        );
         loop {
-            let idle_deadline = Instant::now()
-                .checked_add(self.config.tail_idle_timeout)
-                .ok_or(SnapshotProducerError::TailIdleTimeout)?;
             let event = tokio::select! {
                 biased;
                 () = source_revocation.cancelled() => {
@@ -605,10 +605,8 @@ impl SnapshotProducer {
                     ));
                 }
                 read = read_client_signal(&mut reader) => return Err(read),
-                () = tokio::time::sleep_until(idle_deadline) => {
-                    return Err(SnapshotProducerError::TailIdleTimeout);
-                }
-                event = tail.recv() => event.ok_or(SnapshotProducerError::TailClosed)?.event,
+                event = tail.recv() => Some(event.ok_or(SnapshotProducerError::TailClosed)?.event),
+                () = tokio::time::sleep(keepalive_interval) => None,
             };
             let terminal = state.encode(event, &tail_key, self.config.tail_limits)?;
             let write_deadline = Instant::now()
@@ -691,16 +689,16 @@ struct EncodedTail {
 impl TailWriteState {
     fn encode(
         &mut self,
-        event: ProducerTailEvent,
+        event: Option<ProducerTailEvent>,
         key: &TailSessionKey,
         limits: TailWireLimits,
     ) -> Result<EncodedTail, SnapshotProducerError> {
         let (frame_type, identity, delivery, watermark, payload, outcome) = match event {
-            ProducerTailEvent::Batch {
+            Some(ProducerTailEvent::Batch {
                 identity,
                 event_watermark,
                 payload,
-            } => {
+            }) => {
                 self.require_identity(&identity)?;
                 if event_watermark <= self.event_watermark {
                     return Err(SnapshotProducerError::WatermarkRegression);
@@ -720,10 +718,10 @@ impl TailWriteState {
                     None,
                 )
             }
-            ProducerTailEvent::CaughtUp {
+            Some(ProducerTailEvent::CaughtUp {
                 identity,
                 event_watermark,
-            } => {
+            }) => {
                 self.require_identity(&identity)?;
                 if event_watermark != self.event_watermark {
                     return Err(SnapshotProducerError::WatermarkRegression);
@@ -737,7 +735,15 @@ impl TailWriteState {
                     None,
                 )
             }
-            ProducerTailEvent::IdentityChanged(identity) => (
+            None => (
+                TailFrameType::Identity,
+                self.identity.clone(),
+                0,
+                0,
+                Bytes::new(),
+                None,
+            ),
+            Some(ProducerTailEvent::IdentityChanged(identity)) => (
                 TailFrameType::Identity,
                 identity,
                 0,
@@ -745,7 +751,7 @@ impl TailWriteState {
                 Bytes::new(),
                 Some(Err(SnapshotProducerError::IdentityChanged)),
             ),
-            ProducerTailEvent::Disconnect(identity) => {
+            Some(ProducerTailEvent::Disconnect(identity)) => {
                 self.require_identity(&identity)?;
                 (
                     TailFrameType::Disconnect,
@@ -1311,7 +1317,7 @@ mod tests {
         let source = ControlledSource::new(snapshot(id.clone(), 0));
         let mut producer_config = config(uid);
         producer_config.snapshot_timeout = std::time::Duration::from_millis(10);
-        producer_config.tail_idle_timeout = std::time::Duration::from_millis(50);
+        producer_config.tail_idle_timeout = std::time::Duration::from_millis(150);
         let producer = SnapshotProducer::new(
             producer_config,
             Arc::new(SnapshotSessionSecret::new(SECRET)),
@@ -1359,7 +1365,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn inactive_tail_expires_at_resettable_idle_deadline() {
+    async fn quiet_tail_sends_authenticated_identity_across_idle_periods() {
         let (server, mut client) = UnixStream::pair().unwrap();
         let uid = server.peer_cred().unwrap().uid();
         let source = ControlledSource::new(snapshot(identity("engine", 1), 0));
@@ -1378,11 +1384,30 @@ mod tests {
         hello(&mut client, &SnapshotSessionSecret::new(SECRET)).await;
         let _ =
             read_snapshot_without_advancing_time(&client, SnapshotSessionLimits::default()).await;
-        tokio::time::advance(std::time::Duration::from_millis(51)).await;
-        assert!(matches!(
-            task.await.unwrap(),
-            Err(SnapshotProducerError::TailIdleTimeout)
-        ));
+        let id = identity("engine", 1);
+        let key = TailSessionKey::derive(
+            &SnapshotSessionSecret::new(SECRET),
+            CHALLENGE,
+            1,
+            TailDirection::CompanionToRouter,
+        );
+        let mut decoder = tail_decoder(&key, &id);
+        let mut fence = SnapshotTailFence::start_bootstrap(
+            id.engine_incarnation.clone(),
+            0,
+            KEY_ID.to_vec(),
+            1,
+        );
+        for _ in 0..4 {
+            tokio::time::advance(std::time::Duration::from_millis(20)).await;
+            let bytes = read_tail_without_advancing_time(&client, TailWireLimits::default()).await;
+            assert!(matches!(
+                decoder.decode(&bytes).unwrap().apply_to(&mut fence),
+                VerifiedTailAction::IdentityCurrent
+            ));
+        }
+        drop(client);
+        assert!(task.await.unwrap().is_err());
         clock_guard.abort();
     }
 

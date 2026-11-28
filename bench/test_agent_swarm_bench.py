@@ -210,6 +210,91 @@ class SwarmTests(unittest.TestCase):
         self.assertEqual(list(summary["by_context"]), ["32-64k"])
         self.assertEqual(summary["slo_goodput"]["ttft_le_2s"], 1.0)
 
+    def test_client_supports_https_scheme_and_default_port(self):
+        client = swarm.Client("https://api.example.com/prefix", "tok", 15)
+        self.assertEqual(client.scheme, "https")
+        self.assertEqual(client.host, "api.example.com")
+        self.assertEqual(client.port, 443)
+        self.assertEqual(client.prefix, "/prefix")
+
+    def test_first_token_counts_tool_calls_delta(self):
+        class ToolCallEngine(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(
+                    b'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "ls"}}]}}]}\n\n'
+                )
+                self.wfile.flush()
+                time.sleep(0.25)
+                self.wfile.write(
+                    b'data: {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}\n\n'
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ToolCallEngine)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            client = swarm.Client(f"http://127.0.0.1:{server.server_address[1]}", None, 10)
+            result = client.chat({"model": "m", "messages": [], "stream": True})
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertLess(result["ttft"], 0.15)
+        self.assertGreaterEqual(result["e2e"], 0.2)
+
+    def test_summary_retains_zero_tpot(self):
+        workload = swarm.Swarm(arguments(self.base, warmup=0.0))
+        workload.records = [
+            dict(
+                ok=True,
+                kind="agent",
+                dev=0,
+                task=0,
+                turn=0,
+                t=1.0,
+                upstream="0",
+                ttft=0.1,
+                e2e=0.1,
+                prompt_tokens=100,
+                cached_tokens=0,
+                completion_tokens=2,
+                tpot=0.0,
+            )
+        ]
+        summary = workload.summary(wall=2.0, tokens_per_word=1.0)
+        self.assertEqual(summary["tpot"]["p50"], 0.0)
+
+    def test_calibration_matches_filler_text_token_budget(self):
+        workload = swarm.Swarm(arguments(self.base))
+        workload.calibrate()
+        sample = workload.filler.text(random.Random("check"), 1000)
+        # FakeEngine counts whitespace tokens, so calibrated 1000-token filler should be ~1000 words.
+        self.assertAlmostEqual(len(sample.split()), 1000, delta=15)
+
+    def test_run_joins_subagents_before_closing_requests_jsonl(self):
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(mode="w+", suffix=".jsonl") as tmp:
+            workload = swarm.Swarm(
+                arguments(
+                    self.base,
+                    requests_jsonl=tmp.name,
+                    subagent_share=1.0,
+                    max_subagents=2,
+                    duration=0.4,
+                    developers=2,
+                )
+            )
+            summary = workload.run()
+            self.assertEqual(summary["requests_failed"], 0)
+            self.assertTrue(all(not t.is_alive() for t in workload.subagent_threads))
+
 
 if __name__ == "__main__":
     unittest.main()

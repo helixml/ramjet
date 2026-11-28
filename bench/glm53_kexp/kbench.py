@@ -13,6 +13,7 @@ Never prints completion content.
 """
 import argparse
 import json
+import re
 import statistics
 import threading
 import time
@@ -32,6 +33,13 @@ TASKS = [
 FILLER = (
     "The quarterly operations review covered supply chain latency, warehouse throughput, "
     "and the migration of the billing service to the new event pipeline. "
+)
+
+_METRIC_LINE_RE = re.compile(
+    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)'
+    r'(?:\{(?:[^"}\n]|"(?:\\.|[^"\\\n])*")*\})?'
+    r'\s+([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?[Ii][Nn][Ff]|[Nn][Aa][Nn])'
+    r'(?:\s+[+-]?\d+(?:\.\d+)?)?\s*$'
 )
 
 
@@ -69,12 +77,14 @@ def post(base, body, timeout=1800):
 def scrape(base):
     """Sum sglang counters across TP ranks' exported series (rank 0 exports)."""
     vals = {}
+    targets = {"sglang:spec_verify_calls_total", "sglang:generation_tokens_total"}
     try:
         with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
             for line in r.read().decode().splitlines():
-                for name in ("sglang:spec_verify_calls_total", "sglang:generation_tokens_total"):
-                    if line.startswith(name + "{") or line.startswith(name + " "):
-                        vals[name] = vals.get(name, 0.0) + float(line.rsplit(" ", 1)[1])
+                match = _METRIC_LINE_RE.match(line)
+                if match and match.group(1) in targets:
+                    name = match.group(1)
+                    vals[name] = vals.get(name, 0.0) + float(match.group(2))
     except Exception:  # noqa: BLE001
         pass
     return vals
@@ -128,27 +138,34 @@ def decode_cell(base, model, conc, max_tokens, rounds, salt):
     ttft = []
     total_out = 0
     for res in results:
-        n = res["usage"].get("completion_tokens", 0)
+        n = res["usage"].get("completion_tokens") or 0
         total_out += n
-        ttft.append(res["first"] - res["t0"])
-        span = res["last"] - res["first"]
-        if n > 1 and span > 0:
-            per_req.append((n - 1) / span)
+        if res["first"] is not None:
+            ttft.append(res["first"] - res["t0"])
+            if res["last"] is not None:
+                span = res["last"] - res["first"]
+                if n > 1 and span > 0:
+                    per_req.append((n - 1) / span)
+    decode_span_sum = sum(
+        r["last"] - r["first"]
+        for r in results
+        if r["first"] is not None and r["last"] is not None
+    )
     return {
         "cell": f"decode-c{conc}",
         "requests": len(results),
         "max_tokens": max_tokens,
-        "decode_tps_per_req_mean": round(statistics.mean(per_req), 2),
-        "decode_tps_per_req_median": round(statistics.median(per_req), 2),
-        "aggregate_out_tps": round(total_out / wall, 2),
-        "ttft_ms_p50": round(1000 * statistics.median(ttft), 1),
+        "decode_tps_per_req_mean": round(statistics.mean(per_req), 2) if per_req else None,
+        "decode_tps_per_req_median": round(statistics.median(per_req), 2) if per_req else None,
+        "aggregate_out_tps": round(total_out / wall, 2) if wall > 0 else None,
+        "ttft_ms_p50": round(1000 * statistics.median(ttft), 1) if ttft else None,
         "wall_s": round(wall, 2),
         # Kernel-speed view independent of EAGLE acceptance (which shifts when
         # numerics change the generated text): tokens per verify and decode
         # wall per verify iteration (c1: summed request decode spans).
         "tokens_per_verify": round(dg / dv, 3) if dv else None,
         "ms_per_iteration": round(
-            1000 * (sum(r["last"] - r["first"] for r in results) if conc == 1 else wall) / dv, 3
+            1000 * (decode_span_sum if conc == 1 else wall) / dv, 3
         ) if dv else None,
     }
 
@@ -169,18 +186,19 @@ def prefill_cell(base, model, tokens, reps, salt):
             "stream_options": {"include_usage": True},
         }
         res = post(base, body)
-        pt = res["usage"].get("prompt_tokens", 0)
-        cached = (res["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-        dt = res["end"] - res["t0"]
+        pt = res["usage"].get("prompt_tokens") or 0
+        cached = (res["usage"].get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        dt = (res["first"] if res["first"] is not None else res["end"]) - res["t0"]
         out.append({"prompt_tokens": pt, "cached": cached, "ttft_s": dt})
     ttfts = [o["ttft_s"] for o in out]
-    pt = out[0]["prompt_tokens"]
+    pt = out[0]["prompt_tokens"] if out else 0
+    med_ttft = statistics.median(ttfts) if ttfts else None
     return {
         "cell": f"prefill-{tokens // 1024}k",
         "prompt_tokens": pt,
-        "cached_max": max(o["cached"] for o in out),
-        "ttft_s_median": round(statistics.median(ttfts), 3),
-        "prefill_tps": round(pt / statistics.median(ttfts), 1),
+        "cached_max": max((o["cached"] for o in out), default=0),
+        "ttft_s_median": round(med_ttft, 3) if med_ttft is not None else None,
+        "prefill_tps": round(pt / med_ttft, 1) if med_ttft else None,
         "reps": reps,
     }
 

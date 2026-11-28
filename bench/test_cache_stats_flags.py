@@ -116,7 +116,7 @@ def _json_argv(document: object) -> list[str]:
 # Ramjet's own reservation for dashboard GPU telemetry: nvidia-smi only, no
 # CUDA. It does not make a deployment a model server.
 TELEMETRY_ONLY_GPU = re.compile(
-    r"driver: nvidia\s*\n\s*count: all\s*\n\s*capabilities: \[gpu, utility\]"
+    r"driver: nvidia\s*\n\s*count: all\s*\n\s*capabilities: \[utility\]"
 )
 
 

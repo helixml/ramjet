@@ -40,6 +40,7 @@ services:
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       CUBLAS_WORKSPACE_CONFIG: ":4096:2:16:8"
       SGLANG_ENABLE_PCIE_IPC_ALLREDUCE: "1"
+      SGLANG_PCIE_IPC_TUNE: "1"
       # TP4 all-reduce (2026-11-22 microbench, 4096-wide bf16): NCCL defaults to
       # the SHM transport here (GPUs meet at a PCIe host bridge) and SGLang
       # forces NCCL_CUMEM_ENABLE=0, so a 6,144-token prefill all-reduce took

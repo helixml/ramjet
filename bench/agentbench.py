@@ -280,6 +280,7 @@ class _ChoiceAssembly:
         self.reasoning = []
         self.tool_calls = {}
         self.finish_reason = None
+        self.generated_at = []
 
     def feed(self, choice):
         if choice.get("finish_reason") is not None:
@@ -292,11 +293,12 @@ class _ChoiceAssembly:
         if isinstance(content, str) and content:
             self.content.append(content)
             generated = True
-        for field in ("reasoning_content", "reasoning"):
-            value = node.get(field)
-            if isinstance(value, str) and value:
-                self.reasoning.append(value)
-                generated = True
+        reasoning = node.get("reasoning_content")
+        if not (isinstance(reasoning, str) and reasoning):
+            reasoning = node.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            self.reasoning.append(reasoning)
+            generated = True
         for position, delta in enumerate(node.get("tool_calls") or []):
             if not isinstance(delta, dict):
                 continue
@@ -349,6 +351,7 @@ class Assembly:
             index = choice.get("index", position)
             state = self.choices.setdefault(index, _ChoiceAssembly())
             if state.feed(choice) and observed_at is not None:
+                state.generated_at.append(observed_at)
                 self.generated_at.append(observed_at)
 
     def results(self):
@@ -387,6 +390,20 @@ class SSEDecoder:
     def finish(self):
         if self.tail.strip():
             self.feed(b"\n")
+
+
+def _json_equal(actual, wanted):
+    if isinstance(actual, bool) or isinstance(wanted, bool):
+        return type(actual) is type(wanted) and actual == wanted
+    if isinstance(actual, dict) and isinstance(wanted, dict):
+        return actual.keys() == wanted.keys() and all(
+            _json_equal(actual[key], wanted[key]) for key in actual
+        )
+    if isinstance(actual, list) and isinstance(wanted, list):
+        return len(actual) == len(wanted) and all(
+            _json_equal(left, right) for left, right in zip(actual, wanted)
+        )
+    return actual == wanted
 
 
 def validate_result(case, result):
@@ -434,7 +451,7 @@ def validate_result(case, result):
             except KeyError:
                 errors.append(f"missing expected argument {path}")
                 continue
-            if actual != wanted_value:
+            if not _json_equal(actual, wanted_value):
                 errors.append(f"argument {path} has unexpected value")
     for path in expected.get("unique_arguments", []):
         try:
@@ -490,10 +507,16 @@ def bounded_route_counts(records):
     counts = {"0": 0, "1": 0, "missing": 0, "other": 0}
     for record in records:
         route = record.get("route")
-        if route in ("0", "1"):
-            counts[route] += 1
-        elif route is None:
+        if route is None:
             counts["missing"] += 1
+        elif (
+            isinstance(route, str)
+            and route.isascii()
+            and route.isdigit()
+            and str(int(route)) == route
+            and int(route) < 64
+        ):
+            counts[route] = counts.get(route, 0) + 1
         else:
             counts["other"] += 1
     return counts
@@ -625,6 +648,8 @@ def tool_result_messages(result, tool_results):
     call ids is the part of a multi-turn session that actually breaks.
     """
     assistant = {"role": "assistant", "content": result["content"] or ""}
+    if result.get("reasoning_content"):
+        assistant["reasoning_content"] = result["reasoning_content"]
     if result["tool_calls"]:
         assistant["tool_calls"] = [
             {
@@ -679,11 +704,25 @@ def turn_record(case, repetition, turn, expectation, body, assembly, route, timi
     errors = validate_choice_results({"expected": expectation}, choice_results)
     prompt, cached, completion = token_counts(result["usage"])
     arrivals = assembly.generated_at
-    intervals = [right - left for left, right in zip(arrivals, arrivals[1:])]
+    choice_arrivals = [
+        choice.generated_at
+        for choice in assembly.choices.values()
+        if choice.generated_at
+    ]
+    if not choice_arrivals and arrivals:
+        choice_arrivals = [arrivals]
+    intervals = [
+        right - left
+        for group in choice_arrivals
+        for left, right in zip(group, group[1:])
+    ]
     ttft = arrivals[0] - started if body["stream"] and arrivals else None
     mean_itl = (
-        (arrivals[-1] - arrivals[0]) / (completion - 1)
-        if len(arrivals) > 1 and completion > 1
+        sum(group[-1] - group[0] for group in choice_arrivals)
+        / (completion - len(choice_arrivals))
+        if choice_arrivals
+        and any(len(group) > 1 for group in choice_arrivals)
+        and completion > len(choice_arrivals)
         else None
     )
     return result, {
@@ -844,22 +883,26 @@ def command_run(args):
     token = os.environ.get("BENCH_TOKEN") or os.environ.get("VLLM_API_KEY")
     if not token:
         raise SystemExit("set BENCH_TOKEN or VLLM_API_KEY")
-    cases = load_cases(args.corpus)
+    raw_cases = load_cases(args.corpus)
     if args.case:
         wanted = set(args.case)
-        cases = [case for case in cases if case["id"] in wanted]
-        missing = wanted - {case["id"] for case in cases}
+        raw_cases = [case for case in raw_cases if case["id"] in wanted]
+        missing = wanted - {case["id"] for case in raw_cases}
         if missing:
             raise SystemExit("unknown cases: " + ", ".join(sorted(missing)))
-    cases = [
-        apply_request_policy(
-            add_prefix(build_context(case, args.salt), args.prefix_kib, args.salt),
-            args.reasoning_effort,
-            args.max_output_tokens,
-            args.thinking,
-        )
-        for case in cases
-    ]
+
+    def _prepare_cases(salt):
+        return [
+            apply_request_policy(
+                add_prefix(build_context(case, salt), args.prefix_kib, salt),
+                args.reasoning_effort,
+                args.max_output_tokens,
+                args.thinking,
+            )
+            for case in raw_cases
+        ]
+
+    cases = _prepare_cases(args.salt)
     metadata = load_metadata(args.metadata_json)
     sampling = (
         {"temperature": 0.0, "top_p": 1.0, "seed": args.seed}
@@ -867,6 +910,7 @@ def command_run(args):
         else {"temperature": 1.0, "top_p": 0.95, "seed": args.seed}
     )
     if args.warmup:
+        warmup_cases = _prepare_cases(f"{args.salt}-warmup")
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
             warmups = [
                 pool.submit(
@@ -878,7 +922,7 @@ def command_run(args):
                     sampling,
                     args.timeout,
                 )
-                for case in cases
+                for case in warmup_cases
             ]
             warmup_results = [
                 record for future in warmups for record in future.result()

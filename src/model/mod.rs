@@ -199,26 +199,25 @@ pub fn content_shape(message: &Map<String, Value>) -> ContentShape {
     let Some(parts) = message.get("content").and_then(Value::as_array) else {
         return ContentShape::Scalar;
     };
-    if parts.iter().all(is_text_part) {
+    if !parts.is_empty() && parts.iter().all(is_text_part) {
         ContentShape::TextParts
     } else {
         ContentShape::NonTextParts
     }
 }
 
-/// Whether a content part carries only text.
+/// Whether a content part carries only plain text with no extra metadata.
 ///
 /// The test is deliberately conservative in one direction: a part is text only
 /// when we can prove it is, because anything misjudged as text gets flattened
 /// into a string and loses whatever else it carried.
 ///
 /// - a bare string is text;
-/// - an object declaring `type: "text"` is text, even with an absent or empty
-///   `text` field — it carries no other payload to lose;
-/// - an object with no `type` but a string `text` is text, the shape the Go
-///   frontend emitted;
-/// - everything else — `image_url`, `video_url`, `input_audio`, and any part
-///   type added later — is not, and must reach the engine untouched.
+/// - an object with only `text: <string>` (or `type: "text"` and `text: <string>`)
+///   is text;
+/// - everything else — missing/non-string `text`, extra metadata fields such as
+///   `cache_control` or `annotations`, `image_url`, `video_url`, `input_audio`,
+///   and any other part type — is not, and must reach the engine untouched.
 #[must_use]
 pub fn is_text_part(part: &Value) -> bool {
     if part.is_string() {
@@ -227,10 +226,13 @@ pub fn is_text_part(part: &Value) -> bool {
     let Some(part) = part.as_object() else {
         return false;
     };
-    match part.get("type").and_then(Value::as_str) {
-        Some("text") => true,
-        Some(_) => false,
-        None => part.get("text").is_some_and(Value::is_string),
+    if !part.get("text").is_some_and(Value::is_string) {
+        return false;
+    }
+    match part.len() {
+        1 => true,
+        2 => part.get("type").and_then(Value::as_str) == Some("text"),
+        _ => false,
     }
 }
 
@@ -329,13 +331,13 @@ pub fn request_class(
         }
         return Ok("tools_declared");
     }
+    if thinking == Some(false) {
+        return Ok("thinking_disabled");
+    }
     if let Some(effort) = effort {
         return profile
             .reasoning_class(effort)
             .ok_or(LocalFailure::Unsupported);
-    }
-    if thinking == Some(false) {
-        return Ok("thinking_disabled");
     }
     if messages.len() > 1
         || messages.iter().any(|message| {
@@ -434,9 +436,24 @@ mod tests {
             "type": "video_url",
             "video_url": {"url": "https://example.invalid/a.mp4"}
         })));
-        // A text-typed part with no payload is still text: flattening it to the
-        // empty string loses nothing. The Go frontend emitted this shape.
-        assert!(is_text_part(&json!({"type": "text"})));
+        // A text-typed part without a string `text` field, or carrying extra
+        // metadata keys, is NOT a plain flattenable text part.
+        assert!(!is_text_part(&json!({"type": "text"})));
+        assert!(!is_text_part(&json!({"type": "text", "text": 123})));
+        assert!(!is_text_part(&json!({
+            "type": "text",
+            "text": "hello",
+            "cache_control": {"type": "ephemeral"}
+        })));
+        assert!(!is_text_part(&json!({
+            "type": "text",
+            "text": "hello",
+            "annotations": []
+        })));
+        assert!(!is_text_part(&json!({
+            "text": "hello",
+            "cache_control": {"type": "ephemeral"}
+        })));
         // An untyped part with no text field could carry anything, so it is not
         // assumed to be text.
         assert!(!is_text_part(
@@ -457,6 +474,10 @@ mod tests {
             ContentShape::TextParts
         );
         assert_eq!(
+            content_shape(&object(&json!({"content": []}))),
+            ContentShape::NonTextParts
+        );
+        assert_eq!(
             content_shape(&object(&json!({
                 "content": [
                     {"type": "text", "text": "a"},
@@ -464,6 +485,20 @@ mod tests {
                 ]
             }))),
             ContentShape::NonTextParts
+        );
+    }
+
+    #[test]
+    fn thinking_false_takes_precedence_over_reasoning_effort_in_request_class() {
+        let profile = profile_for("deepseek-v4-r34").expect("deepseek-v4-r34 profile registered");
+        let request = object(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"thinking": false}
+        }));
+        assert_eq!(
+            request_class(profile, &request).ok(),
+            Some("thinking_disabled")
         );
     }
 

@@ -54,7 +54,8 @@ METRICS_URLS = [
     ).split(",")
     if value.strip()
 ]
-METRICS_INTERVAL = float(os.environ.get("METRICS_INTERVAL", "0.02"))
+METRICS_INTERVAL = float(os.environ.get("METRICS_INTERVAL", "0.25"))
+SPEC_MODE = os.environ.get("BENCH_SPEC_MODE", "enabled").strip().lower()
 REQUIRE_RECONCILED = os.environ.get(
     "BENCH_REQUIRE_RECONCILED_SPECULATION", "0"
 )
@@ -64,6 +65,8 @@ if min(PREFILL_TOKENS, DECODERS, DECODE_TOKENS, RUNS) <= 0:
     raise SystemExit("prefill_tokens, decoders, decode_tokens, and runs must be positive")
 if ORDER not in ("prefill-first", "decode-first"):
     raise SystemExit("MIXED_ORDER must be prefill-first or decode-first")
+if SPEC_MODE not in {"enabled", "disabled"}:
+    raise SystemExit("BENCH_SPEC_MODE must be enabled or disabled")
 if REQUIRE_RECONCILED not in {"0", "1"}:
     raise SystemExit("BENCH_REQUIRE_RECONCILED_SPECULATION must be 0 or 1")
 REQUIRE_RECONCILED = REQUIRE_RECONCILED == "1"
@@ -139,10 +142,13 @@ def stream_request(kind, prompt, max_tokens, output, key, first_event=None):
                     if first_event is not None:
                         first_event.set()
                 usage = event.get("usage") or {}
-                prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
-                completion_tokens = usage.get("completion_tokens", completion_tokens)
+                if usage.get("prompt_tokens") is not None:
+                    prompt_tokens = usage["prompt_tokens"]
+                if usage.get("completion_tokens") is not None:
+                    completion_tokens = usage["completion_tokens"]
                 details = usage.get("prompt_tokens_details") or {}
-                cached_tokens = details.get("cached_tokens", cached_tokens)
+                if details.get("cached_tokens") is not None:
+                    cached_tokens = details["cached_tokens"]
         ended = time.perf_counter()
         ok = first is not None and prompt_tokens > 0 and completion_tokens > 0
         output[key] = {
@@ -256,7 +262,7 @@ def ordinary_delta(before, after):
 class AggregatePeakSampler:
     """Poll aggregate gauges across one exact engine set."""
 
-    def __init__(self, urls, interval=0.02):
+    def __init__(self, urls, interval=0.25):
         self.urls = urls
         self.interval = interval
         self.peaks = {key: None for key in GAUGES}
@@ -298,7 +304,16 @@ class AggregatePeakSampler:
             self._stop.wait(self.interval)
 
 
-def reconcile(records, engine, speculative):
+def _snapshot_delta(before, after, key):
+    if before is None or after is None:
+        return None
+    left, right = before.get(key), after.get(key)
+    if left is None or right is None or right < left:
+        return None
+    return int(right - left)
+
+
+def reconcile(records, engine, speculative, before_spec=None, after_spec=None):
     good = [record for record in records if record.get("ok")]
     client = {
         "requests": len(good),
@@ -308,14 +323,20 @@ def reconcile(records, engine, speculative):
         ),
         "preemptions": 0,
     }
+    engine_requests = (
+        None if speculative is None else speculative.get("engine_finished_requests")
+    )
+    if engine_requests is None:
+        engine_requests = _snapshot_delta(before_spec, after_spec, "finished_requests")
+    engine_generation = (
+        None if speculative is None else speculative.get("engine_generation_tokens")
+    )
+    if engine_generation is None:
+        engine_generation = _snapshot_delta(before_spec, after_spec, "generation_tokens")
     engine_values = {
-        "requests": (
-            None if speculative is None else speculative.get("engine_finished_requests")
-        ),
+        "requests": engine_requests,
         "prompt_tokens": None if engine is None else engine.get("prompt_tokens"),
-        "generation_tokens": (
-            None if speculative is None else speculative.get("engine_generation_tokens")
-        ),
+        "generation_tokens": engine_generation,
         "preemptions": None if engine is None else engine.get("preemptions"),
     }
     matches = {
@@ -366,9 +387,9 @@ decodes = [
 prefill_ttfts = [item["ttft"] for item in prefills if item.get("ttft") is not None]
 decode_ttfts = [item["ttft"] for item in decodes if item.get("ttft") is not None]
 decode_rates = [
-    item["completion_tokens"] / item["decode_seconds"]
+    (item["completion_tokens"] - 1) / item["decode_seconds"]
     for item in decodes
-    if item.get("decode_seconds") and item.get("completion_tokens")
+    if item.get("decode_seconds") and (item.get("completion_tokens") or 0) > 1
 ]
 aggregate_rates = []
 for run in runs:
@@ -380,14 +401,18 @@ for run in runs:
 before_ordinary, before_speculative = metrics_before or (None, None)
 after_ordinary, after_speculative = metrics_after or (None, None)
 engine = ordinary_delta(before_ordinary, after_ordinary)
+combined_before_spec = combine_speculative_snapshots(before_speculative)
+combined_after_spec = combine_speculative_snapshots(after_speculative)
 speculative = speculative_delta(
-    combine_speculative_snapshots(before_speculative),
-    combine_speculative_snapshots(after_speculative),
+    combined_before_spec,
+    combined_after_spec,
     sum(item.get("completion_tokens", 0) for item in requests if item.get("ok")),
     sum(item.get("ok") is True for item in requests),
-    expected_enabled=True,
+    expected_enabled=SPEC_MODE == "enabled",
 )
-reconciliation = reconcile(requests, engine, speculative)
+reconciliation = reconcile(
+    requests, engine, speculative, combined_before_spec, combined_after_spec
+)
 run_route_relationships = []
 for index, run in enumerate(runs):
     prefill_route = run.get("prefill", {}).get("route")

@@ -19,7 +19,7 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use thiserror::Error;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -55,7 +55,7 @@ use crate::{
 };
 
 /// The publication state shared by reconnecting consumer sessions and routing.
-pub type SharedSnapshotPublication = Arc<Mutex<SnapshotBootstrapActor<DigestKvIndex>>>;
+pub type SharedSnapshotPublication = Arc<RwLock<SnapshotBootstrapActor<DigestKvIndex>>>;
 
 #[derive(Clone, Debug)]
 pub struct SnapshotConsumerConfig {
@@ -93,7 +93,7 @@ impl SnapshotConsumer {
         actor_limits: SnapshotActorLimits,
     ) -> Result<Self, SnapshotActorError> {
         let digest_key_id = *BlockDigester::new(digest_secret).key_id().as_bytes();
-        let publication = Arc::new(Mutex::new(SnapshotBootstrapActor::new(actor_limits)?));
+        let publication = Arc::new(RwLock::new(SnapshotBootstrapActor::new(actor_limits)?));
         Ok(Self {
             config,
             session_secret,
@@ -119,7 +119,7 @@ impl SnapshotConsumer {
     /// Consume one already-connected companion session until it is fenced.
     ///
     /// The caller owns challenge randomness and reuse prevention. `deadline` is
-    /// the sole end-to-end budget; no phase creates a fresh relative timeout.
+    /// the absolute deadline for snapshot bootstrap and installation.
     /// Dropping this future synchronously revokes any publication it owns and
     /// signals cancellation to in-progress blocking snapshot construction.
     ///
@@ -152,28 +152,21 @@ impl SnapshotConsumer {
     /// lifecycle errors as [`Self::consume`].
     pub async fn consume_with_expected_incarnation(
         &self,
-        stream: UnixStream,
+        mut stream: UnixStream,
         challenge: SnapshotSessionChallenge,
         deadline: Instant,
         expected_engine_incarnation: EngineIncarnation,
     ) -> Result<(), SnapshotConsumerError> {
-        timeout_at(
+        let authenticated = timeout_at(
             deadline,
-            self.consume_until(stream, challenge, &expected_engine_incarnation),
+            self.request_authenticated_snapshot(
+                &mut stream,
+                challenge,
+                &expected_engine_incarnation,
+            ),
         )
         .await
-        .map_err(|_| SnapshotConsumerError::Timeout)?
-    }
-
-    async fn consume_until(
-        &self,
-        mut stream: UnixStream,
-        challenge: SnapshotSessionChallenge,
-        expected_engine_incarnation: &EngineIncarnation,
-    ) -> Result<(), SnapshotConsumerError> {
-        let authenticated = self
-            .request_authenticated_snapshot(&mut stream, challenge, expected_engine_incarnation)
-            .await?;
+        .map_err(|_| SnapshotConsumerError::Timeout)??;
         let identity = SnapshotActorIdentity {
             engine_incarnation: authenticated.engine_incarnation().clone(),
             digest_key_id: *authenticated.digest_key_id(),
@@ -181,7 +174,7 @@ impl SnapshotConsumer {
         };
         let started = self
             .publication
-            .lock()
+            .write()
             .start_session(identity.clone(), self.config.minimum_snapshot_watermark)
             .map_err(SnapshotConsumerError::Actor)?;
         let cancellation = Arc::new(AtomicBool::new(false));
@@ -191,7 +184,7 @@ impl SnapshotConsumer {
             cancellation: Arc::clone(&cancellation),
         };
         require_action(
-            self.publication.lock().begin_snapshot_build(started.epoch),
+            self.publication.write().begin_snapshot_build(started.epoch),
             &[ActorActionKind::SnapshotBuildStarted],
         )?;
 
@@ -222,10 +215,11 @@ impl SnapshotConsumer {
         let prepared = loop {
             tokio::select! {
                 biased;
+                () = tokio::time::sleep_until(deadline) => return Err(SnapshotConsumerError::Timeout),
                 build_result = &mut build => match build_result {
                     Ok(prepared) => break prepared,
                     Err(error) => {
-                        self.publication.lock().snapshot_build_failed(started.epoch);
+                        self.publication.write().snapshot_build_failed(started.epoch);
                         return Err(error);
                     }
                 },
@@ -233,7 +227,7 @@ impl SnapshotConsumer {
                     let verified = tail_decoder
                         .decode(&frame?)
                         .map_err(SnapshotConsumerError::Tail)?;
-                    let action = self.publication.lock().accept_tail_frame(
+                    let action = self.publication.write().accept_tail_frame(
                         started.epoch,
                         verified,
                         |index, payload| adapter.apply(index, payload).map(|_| ()),
@@ -243,6 +237,9 @@ impl SnapshotConsumer {
             }
         };
         self.install_private_generation(started.epoch, prepared, adapter)?;
+        if Instant::now() >= deadline {
+            return Err(SnapshotConsumerError::Timeout);
+        }
         self.consume_tail(
             &mut stream,
             &mut tail_reader,
@@ -317,7 +314,7 @@ impl SnapshotConsumer {
     ) -> Result<(), SnapshotConsumerError> {
         let installed = self
             .publication
-            .lock()
+            .write()
             .install_prepared_snapshot(epoch, prepared, |index, payload| {
                 adapter.apply(index, payload).map(|_| ())
             })
@@ -326,6 +323,7 @@ impl SnapshotConsumer {
             installed,
             &[
                 ActorActionKind::SnapshotInstalled,
+                ActorActionKind::IdentityCurrent,
                 ActorActionKind::TailApplied,
                 ActorActionKind::Published,
                 ActorActionKind::AlreadyPublished,
@@ -348,7 +346,7 @@ impl SnapshotConsumer {
                 .map_err(SnapshotConsumerError::Tail)?;
             let action =
                 self.publication
-                    .lock()
+                    .write()
                     .accept_tail_frame(epoch, verified, |index, payload| {
                         adapter.apply(index, payload).map(|_| ())
                     });
@@ -435,7 +433,7 @@ struct SessionFenceGuard {
 impl Drop for SessionFenceGuard {
     fn drop(&mut self) {
         self.cancellation.store(true, Ordering::Release);
-        self.publication.lock().disconnected(self.epoch);
+        self.publication.write().disconnected(self.epoch);
     }
 }
 
@@ -720,7 +718,7 @@ mod tests {
     async fn wait_until_published(publication: &SharedSnapshotPublication) {
         timeout_at(Instant::now() + Duration::from_secs(1), async {
             loop {
-                if publication.lock().published_index().is_some() {
+                if publication.read().published_index().is_some() {
                     return;
                 }
                 tokio::task::yield_now().await;
@@ -789,7 +787,7 @@ mod tests {
 
         wait_until_published(&publication).await;
         assert_eq!(
-            publication.lock().published_index().unwrap().stats().nodes,
+            publication.read().published_index().unwrap().stats().nodes,
             0
         );
         release_sender.send(()).unwrap();
@@ -799,7 +797,7 @@ mod tests {
             SnapshotConsumerError::Fenced(SnapshotTailFenceReason::Disconnected)
         ));
         companion_task.await.unwrap();
-        assert!(publication.lock().published_index().is_none());
+        assert!(publication.read().published_index().is_none());
     }
 
     #[tokio::test]
@@ -834,8 +832,8 @@ mod tests {
             SnapshotConsumerError::Tail(TailWireError::AuthenticationFailed)
         ));
         companion_task.abort();
-        assert!(publication.lock().published_index().is_none());
-        assert_eq!(publication.lock().session_count(), 0);
+        assert!(publication.read().published_index().is_none());
+        assert_eq!(publication.read().session_count(), 0);
     }
 
     #[tokio::test]
@@ -873,7 +871,7 @@ mod tests {
             SnapshotConsumerError::Fenced(SnapshotTailFenceReason::TailGap)
         ));
         companion_task.abort();
-        assert!(publication.lock().published_index().is_none());
+        assert!(publication.read().published_index().is_none());
     }
 
     #[tokio::test]
@@ -896,7 +894,7 @@ mod tests {
             SnapshotConsumerError::Session(SnapshotSessionError::StaleGeneration)
         ));
         companion_task.await.unwrap();
-        assert_eq!(publication.lock().session_count(), 0);
+        assert_eq!(publication.read().session_count(), 0);
     }
 
     #[tokio::test]
@@ -928,7 +926,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, SnapshotConsumerError::Disconnected));
         companion_task.await.unwrap();
-        assert!(publication.lock().published_index().is_none());
+        assert!(publication.read().published_index().is_none());
     }
 
     #[tokio::test]
@@ -963,8 +961,8 @@ mod tests {
         wait_until_published(&publication).await;
         consumer_task.abort();
         assert!(consumer_task.await.unwrap_err().is_cancelled());
-        assert!(publication.lock().published_index().is_none());
-        assert_eq!(publication.lock().session_count(), 0);
+        assert!(publication.read().published_index().is_none());
+        assert_eq!(publication.read().session_count(), 0);
         companion_task.abort();
     }
 }

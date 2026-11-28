@@ -130,6 +130,7 @@ services:
       # publishers. Older generations remain fenced instead of being trusted.
       RJ_KV_EVENT_REPLAY_LIMIT: ${RJ_KV_EVENT_REPLAY_LIMIT:-8192}
       RJ_KV_EVENT_REPLAY_TAIL_LIMIT: ${RJ_KV_EVENT_REPLAY_TAIL_LIMIT:-64}
+      RJ_KV_EVENT_PUBLISHER_BUFFER_STEPS: ${RJ_KV_EVENT_PUBLISHER_BUFFER_STEPS:-10000}
       RJ_KV_EVENT_TIMEOUT_MS: ${RJ_KV_EVENT_TIMEOUT_MS:-180000}
       RJ_ADAPTIVE_CONFIG_PATH: /etc/ramjet/adaptive-config.json
       RJ_MACHINEVIEW_AGENT_URL: http://172.19.0.1:8016/sample

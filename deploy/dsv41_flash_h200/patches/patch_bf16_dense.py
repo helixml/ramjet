@@ -41,6 +41,14 @@ edit("srt/layers/quantization/fp8.py",
             s = s.repeat_interleave(bn, dim=0)[:n].repeat_interleave(bk, dim=1)[:, :k]
             layer.weight_bf16 = (layer.weight.data.float() * s).to(torch.bfloat16).contiguous()
             del s
+            layer.weight.data = torch.empty(
+                0, dtype=layer.weight.dtype, device=layer.weight.device
+            )
+            layer.weight_scale_inv.data = torch.empty(
+                0,
+                dtype=layer.weight_scale_inv.dtype,
+                device=layer.weight_scale_inv.device,
+            )
 ''')
 
 edit("srt/layers/quantization/fp8.py",

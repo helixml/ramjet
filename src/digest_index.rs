@@ -388,18 +388,12 @@ impl DigestKvIndex {
             .map(|chunk| (self.commit)(&self.digester, chunk))
             .collect::<Result<Vec<_>, _>>()?;
         let mut cursor = parent_id;
-        let mut first_new = commitments.len();
         let mut existing_path = Vec::with_capacity(commitments.len());
 
-        for (position, (commitment, external_hash)) in
-            commitments.iter().zip(&event.block_hashes).enumerate()
-        {
+        for (commitment, external_hash) in commitments.iter().zip(&event.block_hashes) {
             let entry = self.node(cursor).children.get(&commitment.primary).copied();
             let child_id = match entry {
-                None => {
-                    first_new = position;
-                    break;
-                }
+                None => break,
                 Some(ChildEntry::Poisoned { .. }) => {
                     return Err(DigestIndexError::DigestCollision);
                 }
@@ -410,7 +404,7 @@ impl DigestKvIndex {
                 }
             };
             let child = self.node(child_id);
-            if child.external_hash.as_ref() != Some(external_hash) {
+            if child.present && child.external_hash.as_ref() != Some(external_hash) {
                 self.poison(cursor, commitment.primary);
                 return Err(DigestIndexError::DigestCollision);
             }
@@ -426,18 +420,7 @@ impl DigestKvIndex {
             }
         }
 
-        let new_nodes = commitments.len().saturating_sub(first_new);
-        let new_token_ids = chunks[first_new..]
-            .iter()
-            .try_fold(0_usize, |total, chunk| total.checked_add(chunk.len()))
-            .ok_or(DigestIndexError::CapacityExceeded)?;
-        let new_hash_bytes = event.block_hashes[first_new..]
-            .iter()
-            .try_fold(0_usize, |total, hash| {
-                total.checked_add(external_hash_len(hash))
-            })
-            .ok_or(DigestIndexError::CapacityExceeded)?;
-        self.ensure_capacity(new_nodes, new_token_ids, new_hash_bytes)?;
+        self.reserve_store_capacity(&chunks, &event.block_hashes, &existing_path)?;
 
         cursor = parent_id;
         for ((commitment, external_hash), chunk) in
@@ -458,6 +441,39 @@ impl DigestKvIndex {
             cursor = child_id;
         }
         Ok(event.block_hashes.len())
+    }
+
+    fn reserve_store_capacity(
+        &mut self,
+        chunks: &[&[u32]],
+        hashes: &[ExternalBlockHash],
+        existing_path: &[usize],
+    ) -> Result<(), DigestIndexError> {
+        let first_new = existing_path.len();
+        let new_nodes = chunks.len() - first_new;
+        let new_token_ids = chunks[first_new..]
+            .iter()
+            .try_fold(0_usize, |total, chunk| total.checked_add(chunk.len()))
+            .ok_or(DigestIndexError::CapacityExceeded)?;
+        let old_path_bytes: usize = existing_path
+            .iter()
+            .filter_map(|&node| self.node(node).external_hash.as_ref())
+            .map(external_hash_len)
+            .sum();
+        let stored_bytes: usize = hashes.iter().map(external_hash_len).sum();
+        self.ensure_capacity(
+            new_nodes,
+            new_token_ids,
+            stored_bytes.saturating_sub(old_path_bytes),
+        )?;
+        // insert_child accounts for new nodes. Reprice hashes on retained nodes here.
+        self.external_hash_bytes -= old_path_bytes;
+        self.external_hash_bytes += hashes[..first_new]
+            .iter()
+            .map(external_hash_len)
+            .sum::<usize>();
+
+        Ok(())
     }
 
     pub fn remove(&mut self, event: &BlockRemoved) -> usize {
@@ -964,10 +980,21 @@ mod tests {
         index.remove(&remove_event(&[10]));
         assert_eq!(index.stats().external_hashes, 1);
         assert_eq!(index.stats().external_hash_bytes, 16);
-        index.store(&store_event(&[10], None, &[1, 2], 2)).unwrap();
-        assert_eq!(index.stats().external_hash_bytes, 16);
-
-        index.remove(&remove_event(&[11, 10]));
+        let mut restored = store_event(&[12], None, &[1, 2], 2);
+        restored.block_hashes = vec![ExternalBlockHash::Bytes(ByteBuf::from(vec![3; 17]))];
+        index.limits.max_total_external_hash_bytes = 24;
+        assert_eq!(
+            index.store(&restored),
+            Err(DigestIndexError::CapacityExceeded)
+        );
+        index.limits.max_total_external_hash_bytes = 25;
+        index.store(&restored).unwrap();
+        assert_eq!(index.find_longest(&[1, 2, 3, 4]).unwrap().token_ids, 4);
+        assert_eq!(index.stats().external_hash_bytes, 25);
+        assert_eq!(index.remove(&remove_event(&[10])), 0);
+        let mut removed = remove_event(&[11]);
+        removed.block_hashes.extend(restored.block_hashes);
+        assert_eq!(index.remove(&removed), 2);
         assert_eq!(index.stats().external_hash_bytes, 0);
     }
 

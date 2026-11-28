@@ -1117,7 +1117,7 @@ fn usize_to_f64(value: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use parking_lot::Mutex;
+    use parking_lot::RwLock;
     use prometheus::Registry;
 
     use super::*;
@@ -1412,7 +1412,7 @@ mod tests {
     fn snapshot_representation_forces_shadow_at_the_routing_boundary() {
         let inventories = (0..2)
             .map(|_| {
-                ExactRouteInventory::snapshot(Arc::new(Mutex::new(
+                ExactRouteInventory::snapshot(Arc::new(RwLock::new(
                     SnapshotBootstrapActor::new(SnapshotActorLimits::default()).unwrap(),
                 )))
             })

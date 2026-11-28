@@ -31,5 +31,5 @@ RUN set -eux; \
   sed -i 's|^\(\s*\)deepseek_v32="DeepseekV3Config",|&\n\1domynedge="DomynEdgeConfig",|' $V/transformers_utils/config.py; \
   sed -i 's|^\(\s*\)"EAGLEConfig": "vllm.transformers_utils.configs.eagle",|\1"DomynEdgeConfig": "vllm.transformers_utils.configs.domyn_edge",\n&|; s|^\(\s*\)"EAGLEConfig",$|\1"DomynEdgeConfig",\n&|' $V/transformers_utils/configs/__init__.py; \
   python3 -c "from vllm.transformers_utils.configs import DomynEdgeConfig; from vllm.model_executor.models.registry import ModelRegistry; assert 'DomynEdgeForCausalLM' in ModelRegistry.get_supported_archs(); import vllm.model_executor.models.domyn_edge"; \
-  if [ "$SUFFIX" = 1 ]; then pip install --no-cache-dir --no-deps arctic-inference \
+  if [ "$SUFFIX" = 1 ]; then pip install --no-cache-dir --no-deps arctic-inference==0.3.0 \
     && python3 -c "from arctic_inference.suffix_decoding import SuffixDecodingCache"; fi

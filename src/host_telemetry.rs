@@ -168,15 +168,28 @@ async fn query_gpus(binary: &Path, fields: &str) -> Result<Vec<GpuSample>, GpuQu
         .arg(format!("--query-gpu={fields}"))
         .arg("--format=csv,noheader,nounits")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(NVIDIA_SMI_TIMEOUT, output).await {
         Ok(Ok(output)) if output.status.success() => Ok(parse_nvidia_smi_csv(
             &String::from_utf8_lossy(&output.stdout),
         )),
-        Ok(Ok(_)) => Err(GpuQueryError::Rejected),
+        Ok(Ok(output)) => Err(gpu_query_failure(&output.stdout, &output.stderr)),
         Ok(Err(_)) | Err(_) => Err(GpuQueryError::Unavailable),
+    }
+}
+
+fn gpu_query_failure(stdout: &[u8], stderr: &[u8]) -> GpuQueryError {
+    if [stdout, stderr].iter().any(|bytes| {
+        let message = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        message.contains("not a valid field")
+            || message.contains("unknown field")
+            || message.contains("unrecognized option")
+    }) {
+        GpuQueryError::Rejected
+    } else {
+        GpuQueryError::Unavailable
     }
 }
 
@@ -588,7 +601,11 @@ fn is_whole_disk(name: &str) -> bool {
         return !name.ends_with(|c: char| c.is_ascii_digit());
     }
     if let Some(rest) = name.strip_prefix("nvme") {
-        return !rest.contains('p');
+        return rest.split_once('n').is_some_and(|(dev, ns)| {
+            [dev, ns]
+                .iter()
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        });
     }
     if let Some(rest) = name.strip_prefix("mmcblk") {
         return !rest.contains('p');
@@ -761,6 +778,18 @@ mod tests {
     }
 
     #[test]
+    fn only_unsupported_gpu_queries_disable_extended_fields() {
+        assert!(matches!(
+            gpu_query_failure(b"", b"Failed to initialize NVML"),
+            GpuQueryError::Unavailable
+        ));
+        assert!(matches!(
+            gpu_query_failure(b"Field is not a valid field to query", b""),
+            GpuQueryError::Rejected
+        ));
+    }
+
+    #[test]
     fn whole_disk_names() {
         for name in ["sda", "vdb", "xvdc", "nvme0n1", "mmcblk0"] {
             assert!(is_whole_disk(name), "{name}");
@@ -768,6 +797,7 @@ mod tests {
         for name in [
             "sda1",
             "nvme0n1p2",
+            "nvme0c0n1",
             "mmcblk0p1",
             "md0",
             "dm-0",

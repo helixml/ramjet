@@ -278,7 +278,7 @@ impl Decision {
         true
     }
 
-    /// Moves a serving candidate to the front, keeping the decision outcome.
+    /// Moves a serving candidate to the front and refreshes score-based outcomes.
     pub(crate) fn promote(&mut self, upstream: usize) -> bool {
         let Some(candidate_position) = self
             .candidates
@@ -308,6 +308,7 @@ impl Decision {
         self.overlap_blocks = selected.overlap_blocks;
         self.affinity_blocks = selected.affinity_blocks;
         self.load_units = selected.request_load_units;
+        self.refresh_scored_outcome();
         true
     }
 
@@ -487,12 +488,14 @@ fn peer_overlaps(
 /// replicas, where the trailing one is the floor), a candidate is credited the
 /// leader's capped overlap minus how far it trails the leader, so the
 /// difference between any two candidates is exactly what the lesser would
-/// recompute. A wider spread cannot keep every pairwise difference: the
-/// leader and the coldest peer still differ by exactly `cap`, and every
-/// candidate between them is credited in proportion to its position in that
-/// spread, rounded up. A warm peer that trails the leader by a full cap
-/// therefore still outranks a cold one, rather than both collapsing to zero
-/// and letting spillover from a busy leader recompute the shared prompt.
+/// recompute. When a cold replica widens the spread beyond `cap`, the leader
+/// still receives `lead.min(cap)` and the coldest peer receives `0`, while
+/// trailing warm peers keep exact deficit separation near the leader
+/// (`leader_credit - (lead - overlap)`) floored by a proportional warm-above-
+/// floor share bounded strictly below the leader (`<= cap / 2`). A strictly
+/// trailing peer therefore never ties the leader, trailing separation is
+/// preserved even when a cold replica joins the fleet, and a warm peer that
+/// trails the leader by a full cap still outranks a cold one.
 pub(crate) fn credited_affinity(
     basis: AffinityBasis,
     overlap: usize,
@@ -506,11 +509,24 @@ pub(crate) fn credited_affinity(
             let lead = peers.lead.max(overlap);
             let floor = peers.floor.min(overlap);
             let spread = lead - floor;
+            let leader_credit = lead.min(cap);
             if spread <= cap {
-                lead.min(cap).saturating_sub(lead - overlap)
+                leader_credit.saturating_sub(lead - overlap)
+            } else if overlap == lead {
+                leader_credit
+            } else if overlap == floor {
+                0
             } else {
-                let credit = (cap as u128 * (overlap - floor) as u128).div_ceil(spread as u128);
-                usize::try_from(credit).unwrap_or(cap).min(cap)
+                let from_leader = leader_credit.saturating_sub(lead - overlap);
+                let warm_cap = cap / 2;
+                let from_floor = usize::try_from(
+                    (warm_cap as u128 * (overlap - floor) as u128).div_ceil(spread as u128),
+                )
+                .unwrap_or(warm_cap)
+                .min(warm_cap);
+                from_leader
+                    .max(from_floor)
+                    .min(leader_credit.saturating_sub(1))
             }
         }
     }
@@ -896,8 +912,9 @@ impl Router {
         let localities = inner
             .states
             .iter()
-            .map(|state| {
-                if self.config.affinity == Affinity::Prefix {
+            .zip(&eligible)
+            .map(|(state, &is_eligible)| {
+                if is_eligible && self.config.affinity == Affinity::Prefix {
                     Locality::walk(
                         fingerprints,
                         |fingerprint| state.lru.peek(fingerprint).copied(),
@@ -1177,6 +1194,7 @@ impl Router {
         units: usize,
     ) -> Option<LoadGuard> {
         self.acquire_gated(upstream, units, true)
+            .map(|(guard, _)| guard)
     }
 
     /// Reserves load on a replica that is currently marked unhealthy.
@@ -1192,16 +1210,17 @@ impl Router {
         units: usize,
     ) -> Option<LoadGuard> {
         self.acquire_gated(upstream, units, false)
+            .map(|(guard, _)| guard)
     }
 
-    fn acquire_gated(
+    pub(crate) fn acquire_gated(
         self: &Arc<Self>,
         upstream: usize,
         units: usize,
         require_healthy: bool,
-    ) -> Option<LoadGuard> {
+    ) -> Option<(LoadGuard, (usize, usize))> {
         let units = units.max(1);
-        {
+        let counts = {
             let mut inner = self.inner.lock();
             let state = inner.states.get_mut(upstream)?;
             if state.drained || (require_healthy && !state.serving()) {
@@ -1209,13 +1228,17 @@ impl Router {
             }
             state.inflight += 1;
             state.load += units;
-        }
-        Some(LoadGuard {
-            router: Arc::clone(self),
-            upstream,
-            units,
-            released: false,
-        })
+            (state.inflight, state.load)
+        };
+        Some((
+            LoadGuard {
+                router: Arc::clone(self),
+                upstream,
+                units,
+                released: false,
+            },
+            counts,
+        ))
     }
 
     pub fn set_healthy(&self, upstream: usize, healthy: bool) {
@@ -1298,38 +1321,88 @@ impl LoadGuard {
     /// <https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin>.
     /// Growing a reservation after dispatch is intentionally unsupported.
     pub fn reduce_to(&mut self, units: usize) -> bool {
+        self.reduce_counts(units).is_some()
+    }
+
+    pub(crate) fn reduce_counts(&mut self, units: usize) -> Option<(usize, usize)> {
         if self.released {
-            return false;
+            return None;
         }
         let units = units.max(1);
         if units >= self.units {
-            return false;
+            return None;
         }
         let released = self.units - units;
         let mut inner = self.router.inner.lock();
-        let Some(state) = inner.states.get_mut(self.upstream) else {
-            return false;
-        };
+        let state = inner.states.get_mut(self.upstream)?;
         state.load = state.load.saturating_sub(released);
         self.units = units;
-        true
+        Some((state.inflight, state.load))
     }
 
-    fn do_release(&mut self) {
+    pub(crate) fn do_release(&mut self) -> Option<(usize, usize)> {
         if self.released {
-            return;
-        }
-        if let Some(state) = self.router.inner.lock().states.get_mut(self.upstream) {
-            state.inflight = state.inflight.saturating_sub(1);
-            state.load = state.load.saturating_sub(self.units);
+            return None;
         }
         self.released = true;
+        self.router
+            .inner
+            .lock()
+            .states
+            .get_mut(self.upstream)
+            .map(|state| {
+                state.inflight = state.inflight.saturating_sub(1);
+                state.load = state.load.saturating_sub(self.units);
+                (state.inflight, state.load)
+            })
     }
 }
 
 impl Drop for LoadGuard {
     fn drop(&mut self) {
         self.do_release();
+    }
+}
+
+struct LimitedVec {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl LimitedVec {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(64 << 10)),
+            limit,
+        }
+    }
+    fn full(&self) -> bool {
+        self.buf.len() == self.limit
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.buf
+            .extend_from_slice(&bytes[..bytes.len().min(self.limit - self.buf.len())]);
+    }
+    fn push(&mut self, byte: u8) {
+        if !self.full() {
+            self.buf.push(byte);
+        }
+    }
+    fn json_string(&mut self, text: &str) {
+        // Even unescaped text produces at least one output byte per input byte.
+        let end = text.ceil_char_boundary((self.limit - self.buf.len()).min(text.len()));
+        let _ = serde_json::to_writer(self, &text[..end]);
+    }
+}
+
+impl std::io::Write for LimitedVec {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = bytes.len().min(self.limit - self.buf.len());
+        self.buf.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1354,16 +1427,15 @@ fn canonical_prompt(body: &[u8], object: Option<&Map<String, Value>>, max_bytes:
         return fallback();
     }
     let messages = messages.map(Vec::as_slice).unwrap_or_default();
-    let mut output = Vec::with_capacity(max_bytes.min(64 << 10));
+    let mut output = LimitedVec::new(max_bytes);
     if let Some(system) = object.get("system").filter(|value| !value.is_null()) {
-        let synthetic = Map::from_iter([
-            ("role".to_owned(), Value::String("system".to_owned())),
-            ("content".to_owned(), system.clone()),
-        ]);
-        append_message(&mut output, &synthetic);
+        output.extend_from_slice(b"message\0role\0\"system\"\0");
+        append_field(&mut output, "content", Some(system));
     }
     let mut leading = 0;
-    while let Some(Value::Object(message)) = messages.get(leading) {
+    while !output.full()
+        && let Some(Value::Object(message)) = messages.get(leading)
+    {
         if !matches!(
             message.get("role").and_then(Value::as_str),
             Some("system" | "developer")
@@ -1389,15 +1461,20 @@ fn canonical_prompt(body: &[u8], object: Option<&Map<String, Value>>, max_bytes:
         "thinking",
         "response_format",
     ] {
+        if output.full() {
+            break;
+        }
         append_field(&mut output, key, object.get(key));
     }
     for message in &messages[leading..] {
+        if output.full() {
+            break;
+        }
         if let Value::Object(message) = message {
             append_message(&mut output, message);
         }
     }
-    output.truncate(max_bytes);
-    output
+    output.buf
 }
 
 /// `/v1/responses`: `instructions` render first as the system turn, then the
@@ -1407,7 +1484,7 @@ fn canonical_prompt(body: &[u8], object: Option<&Map<String, Value>>, max_bytes:
 /// serialized with sorted keys, so neither they nor key order can move the
 /// prefix.
 fn canonical_responses_prompt(object: &Map<String, Value>, max_bytes: usize) -> Vec<u8> {
-    let mut output = Vec::with_capacity(max_bytes.min(64 << 10));
+    let mut output = LimitedVec::new(max_bytes);
     output.extend_from_slice(b"responses\0");
     append_prompt_text(&mut output, "instructions", object.get("instructions"));
     for key in [
@@ -1418,33 +1495,40 @@ fn canonical_responses_prompt(object: &Map<String, Value>, max_bytes: usize) -> 
         "text",
         "chat_template_kwargs",
     ] {
+        if output.full() {
+            break;
+        }
         append_field(&mut output, key, object.get(key));
     }
     match object.get("input") {
         Some(Value::Array(items)) => {
             for item in items {
+                if output.full() {
+                    break;
+                }
                 append_field(&mut output, "item", Some(item));
             }
         }
         input => append_prompt_text(&mut output, "input", input),
     }
-    output.truncate(max_bytes);
-    output
+    output.buf
 }
 
 /// `/v1/completions`: only the prompt itself, so sampling and streaming
 /// options anywhere in the body cannot move the prefix.
 fn canonical_completion_prompt(object: &Map<String, Value>, max_bytes: usize) -> Vec<u8> {
-    let mut output = Vec::with_capacity(max_bytes.min(64 << 10));
+    let mut output = LimitedVec::new(max_bytes);
     output.extend_from_slice(b"completion\0");
     append_prompt_text(&mut output, "prompt", object.get("prompt"));
-    output.truncate(max_bytes);
-    output
+    output.buf
 }
 
 /// A string is appended as its raw bytes, so a prompt that grows by appending
 /// keeps every earlier block; anything else is canonical JSON.
-fn append_prompt_text(output: &mut Vec<u8>, key: &str, value: Option<&Value>) {
+fn append_prompt_text(output: &mut LimitedVec, key: &str, value: Option<&Value>) {
+    if output.full() {
+        return;
+    }
     match value {
         Some(Value::String(text)) => {
             output.extend_from_slice(key.as_bytes());
@@ -1456,7 +1540,7 @@ fn append_prompt_text(output: &mut Vec<u8>, key: &str, value: Option<&Value>) {
     }
 }
 
-fn append_message(output: &mut Vec<u8>, message: &Map<String, Value>) {
+fn append_message(output: &mut LimitedVec, message: &Map<String, Value>) {
     output.extend_from_slice(b"message\0");
     for key in [
         "role",
@@ -1468,11 +1552,14 @@ fn append_message(output: &mut Vec<u8>, message: &Map<String, Value>) {
         "function_call",
         "tool_call_id",
     ] {
+        if output.full() {
+            break;
+        }
         append_field(output, key, message.get(key));
     }
 }
 
-fn append_field(output: &mut Vec<u8>, key: &str, value: Option<&Value>) {
+fn append_field(output: &mut LimitedVec, key: &str, value: Option<&Value>) {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return;
     };
@@ -1485,11 +1572,17 @@ fn append_field(output: &mut Vec<u8>, key: &str, value: Option<&Value>) {
 /// Serialize JSON with recursively sorted object keys. Fingerprints must not
 /// depend on `serde_json`'s optional `preserve_order` feature, which transitive
 /// tokenizer dependencies can enable for the entire crate graph.
-fn append_canonical_json(output: &mut Vec<u8>, value: &Value) {
+fn append_canonical_json(output: &mut LimitedVec, value: &Value) {
+    if output.full() {
+        return;
+    }
     match value {
         Value::Array(values) => {
             output.push(b'[');
             for (index, value) in values.iter().enumerate() {
+                if output.full() {
+                    break;
+                }
                 if index > 0 {
                     output.push(b',');
                 }
@@ -1499,21 +1592,42 @@ fn append_canonical_json(output: &mut Vec<u8>, value: &Value) {
         }
         Value::Object(object) => {
             output.push(b'{');
+            if output.full() {
+                return;
+            }
             let mut keys = object.keys().collect::<Vec<_>>();
             keys.sort_unstable();
             for (index, key) in keys.into_iter().enumerate() {
+                if output.full() {
+                    break;
+                }
                 if index > 0 {
                     output.push(b',');
                 }
-                serde_json::to_writer(&mut *output, key)
-                    .expect("serializing a JSON object key into Vec cannot fail");
+                output.json_string(key);
                 output.push(b':');
                 append_canonical_json(output, &object[key]);
             }
             output.push(b'}');
         }
-        _ => serde_json::to_writer(output, value)
-            .expect("serializing a JSON scalar into Vec cannot fail"),
+        Value::String(text) => output.json_string(text),
+        _ => {
+            let _ = serde_json::to_writer(output, value);
+        }
+    }
+}
+
+#[test]
+fn canonical_prefix_matches_wire_goldens_at_every_cut() {
+    for (input, expected) in [
+        (r#"{"system":"é","messages":[{"role":"user","content":"x"}]}"#, b"message\0role\0\"system\"\0content\0\"\xc3\xa9\"\0message\0role\0\"user\"\0content\0\"x\"\0".as_slice()),
+        (r#"{"input":[{"z":1,"a":[true,"x\n"]}]}"#, b"responses\0item\0{\"a\":[true,\"x\\n\"],\"z\":1}\0".as_slice()),
+        (r#"{"prompt":"éx"}"#, b"completion\0prompt\0\xc3\xa9x\0".as_slice()),
+    ] {
+        let value: Value = serde_json::from_str(input).unwrap();
+        for limit in 0..=expected.len()+1 {
+            assert_eq!(canonical_prompt(input.as_bytes(), value.as_object(), limit), expected[..limit.min(expected.len())]);
+        }
     }
 }
 
@@ -2696,6 +2810,7 @@ mod tests {
         for lead in [0_usize, 1, 31, 32, 33, 64, 72, 500] {
             for floor in 0..=lead.min(80) {
                 let peers = PeerOverlap { floor, lead };
+                let leader_credit = lead.min(cap);
                 let mut previous = None;
                 for overlap in floor..=lead {
                     let credit = credited_affinity(AffinityBasis::Relative, overlap, peers, cap);
@@ -2706,18 +2821,24 @@ mod tests {
                     if overlap > floor && lead > 0 {
                         assert!(credit > 0, "warmer than the floor at {overlap}");
                     }
+                    if overlap < lead && lead > 0 {
+                        assert!(
+                            credit < leader_credit,
+                            "trailing peer must never tie leader: {floor}..{lead} at {overlap} got {credit}"
+                        );
+                    }
                     previous = Some(credit);
                 }
                 assert_eq!(
                     credited_affinity(AffinityBasis::Relative, lead, peers, cap),
-                    lead.min(cap)
+                    leader_credit
                 );
                 if lead - floor <= cap {
                     // Inside one cap every pairwise difference is exact.
                     for overlap in floor..=lead {
                         assert_eq!(
                             credited_affinity(AffinityBasis::Relative, overlap, peers, cap),
-                            lead.min(cap) - (lead - overlap)
+                            leader_credit - (lead - overlap)
                         );
                     }
                 } else {
@@ -2726,6 +2847,67 @@ mod tests {
                         0
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn relative_preserves_leader_advantage_with_cold_replicas() {
+        let cap = 32;
+        // [320, 311, 0]: trailing warm peer (311) must never round up to tie
+        // the leader (320) at cap=32, and preserves exact 9-block separation.
+        let peers = PeerOverlap {
+            floor: 0,
+            lead: 320,
+        };
+        let leader = credited_affinity(AffinityBasis::Relative, 320, peers, cap);
+        let warm = credited_affinity(AffinityBasis::Relative, 311, peers, cap);
+        let cold = credited_affinity(AffinityBasis::Relative, 0, peers, cap);
+        assert_eq!(leader, 32);
+        assert_eq!(warm, 23);
+        assert_eq!(cold, 0);
+        assert!(warm < leader);
+        assert!(warm > cold);
+
+        // [170, 160] vs [170, 160, 0]: introducing a cold replica must not
+        // collapse the 10-block separation between leader and warm peer.
+        let no_cold = PeerOverlap {
+            floor: 160,
+            lead: 170,
+        };
+        let with_cold = PeerOverlap {
+            floor: 0,
+            lead: 170,
+        };
+        let sep_without_cold = credited_affinity(AffinityBasis::Relative, 170, no_cold, cap)
+            - credited_affinity(AffinityBasis::Relative, 160, no_cold, cap);
+        let sep_with_cold = credited_affinity(AffinityBasis::Relative, 170, with_cold, cap)
+            - credited_affinity(AffinityBasis::Relative, 160, with_cold, cap);
+        assert_eq!(sep_without_cold, 10);
+        assert_eq!(sep_with_cold, 10);
+        assert!(credited_affinity(AffinityBasis::Relative, 160, with_cold, cap) > 0);
+        assert_eq!(
+            credited_affinity(AffinityBasis::Relative, 0, with_cold, cap),
+            0
+        );
+
+        // Edge case: small caps still keep leader > trailing and warm > floor when cap >= 2.
+        for small_cap in [1_usize, 2, 3] {
+            let wide = PeerOverlap {
+                floor: 0,
+                lead: 100,
+            };
+            let lead_c = credited_affinity(AffinityBasis::Relative, 100, wide, small_cap);
+            let trail_c = credited_affinity(AffinityBasis::Relative, 99, wide, small_cap);
+            let floor_c = credited_affinity(AffinityBasis::Relative, 0, wide, small_cap);
+            assert_eq!(lead_c, small_cap);
+            assert!(trail_c < lead_c, "cap={small_cap}");
+            assert_eq!(floor_c, 0);
+            if small_cap >= 2 {
+                assert!(
+                    credited_affinity(AffinityBasis::Relative, 1, wide, small_cap) >= 1,
+                    "cap={small_cap}"
+                );
             }
         }
     }
@@ -2997,6 +3179,50 @@ mod tests {
         assert_eq!(decision.candidates[0], 2);
         assert!(decision.restrict_to(&[true, false, false]));
         assert_eq!(decision.outcome, Outcome::Single);
+    }
+
+    #[test]
+    fn promote_refreshes_stale_score_outcome() {
+        let router = Arc::new(Router::new(fleet(3, AffinityBasis::Absolute)));
+        let chain = (1..=20).collect::<Vec<u64>>();
+        router.observe(0, &chain);
+        let mut decision = router.route_prepared(1, &chain);
+        assert_eq!(decision.candidates[0], 0);
+        assert_eq!(decision.outcome, Outcome::Overlap);
+
+        // Promoting a cold replica must not leave a stale Overlap outcome.
+        assert!(decision.promote(1));
+        assert_eq!(decision.candidates[0], 1);
+        assert_eq!(decision.overlap_blocks, 0);
+        assert_ne!(decision.outcome, Outcome::Overlap);
+        assert_eq!(decision.outcome, Outcome::Load);
+
+        // Promoting the warm replica back restores Overlap.
+        assert!(decision.promote(0));
+        assert_eq!(decision.overlap_blocks, 20);
+        assert_eq!(decision.outcome, Outcome::Overlap);
+
+        // Authority outcomes (StateAffinity, Exact) are preserved.
+        decision.outcome = Outcome::Exact;
+        assert!(decision.promote(1));
+        assert_eq!(decision.outcome, Outcome::Exact);
+    }
+
+    #[test]
+    fn route_eligible_skips_locality_walk_for_ineligible_upstreams() {
+        let router = Router::new(fleet(3, AffinityBasis::Absolute));
+        let chain = (1..=20).collect::<Vec<u64>>();
+        router.observe(0, &chain);
+        let (decision, _, _) = route_eligible_at(
+            &router,
+            &chain,
+            SpeculationPreference::Neutral,
+            &[false, true, true],
+        );
+        let ineligible = candidate(&decision, 0);
+        assert_eq!(ineligible.overlap_blocks, 0);
+        assert_eq!(ineligible.stale_blocks, 0);
+        assert!(ineligible.overlap_ages_ms.is_empty());
     }
 
     #[test]

@@ -587,13 +587,17 @@ fn parse_target_series(rest: &str) -> Result<(BTreeMap<String, String>, u64), Pa
     };
     let mut fields = rest.split_ascii_whitespace();
     let value = fields.next().ok_or(ParseFailure::Malformed)?;
-    if fields.next().is_some() {
+    if fields
+        .next()
+        .is_some_and(|stamp| stamp.parse::<i64>().is_err())
+        || fields.next().is_some()
+    {
         return Err(ParseFailure::Malformed);
     }
     Ok((labels, parse_counter(value)?))
 }
 
-fn quoted_closing_brace(input: &str) -> Option<usize> {
+pub(crate) fn quoted_closing_brace(input: &str) -> Option<usize> {
     let mut quoted = false;
     let mut escaped = false;
     for (index, character) in input.char_indices() {
@@ -720,6 +724,16 @@ mod tests {
 
     fn incarnation(byte: u8) -> AttestedEngineCoreIncarnation {
         AttestedEngineCoreIncarnation::from_commitment([byte; 32])
+    }
+
+    #[test]
+    fn parses_optional_sample_timestamp() {
+        assert_eq!(
+            parse_target_series(r#"{replica="a"} 12 123456"#).unwrap().1,
+            12
+        );
+        assert!(parse_target_series("12 tomorrow").is_err());
+        assert!(parse_target_series("12 123 456").is_err());
     }
 
     #[test]

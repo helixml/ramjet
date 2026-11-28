@@ -33,7 +33,7 @@ services:
           devices:
             - driver: nvidia
               count: all
-              capabilities: [gpu, utility]
+              capabilities: [utility]
     networks:
       - qwen-engine
       - glm-engine
@@ -58,6 +58,7 @@ services:
       RJ_ROUTE_CHUNK_BYTES: "2048"
       RJ_ROUTE_MAX_PREFIX_BYTES: "2097152"
       RJ_ROUTE_MAX_OVERLAP_BLOCKS: "32"
+      RJ_ROUTE_AFFINITY_BASIS: ${RJ_ROUTE_AFFINITY_BASIS:-relative}
       RJ_ROUTE_LOAD_UNIT_BYTES: "32768"
       RJ_ROUTE_MAX_LOAD_UNITS: "8"
       RJ_ROUTE_PHASE_AWARE_LOAD: "true"
@@ -91,6 +92,7 @@ services:
       RJ_KV_EVENT_MODE: "off"
       RJ_SNAPSHOT_ROUTE_MODE: "off"
       RJ_UPSTREAM_ADMISSION_MODE: http
+      RJ_UPSTREAM_RANK_PROBE: ${RJ_UPSTREAM_RANK_PROBE:-all}
       RJ_UPSTREAM_WARMUP_MODE: enforce
       RJ_UPSTREAM_WARMUP_CONSECUTIVE_SUCCESSES: "3"
       RJ_UPSTREAM_WARMUP_STABLE_SECONDS: "30"
@@ -98,6 +100,7 @@ services:
       RJ_MACHINEVIEW_HOST_ROOT: /host
       RJ_MACHINEVIEW_DISKS: /,/prod
       RJ_MACHINEVIEW_STATE_PATH: /machineview/state.json
+      RJ_MACHINEVIEW_UPSTREAM_GPUS: "4,5;6,7;0,1,2,3"
 
 networks:
   qwen-engine:

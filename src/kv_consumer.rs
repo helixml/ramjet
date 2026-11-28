@@ -303,9 +303,15 @@ async fn consume_connection(
             }
             LiveActivity::Batch(batch) => batch,
         };
-        let replay = ingest_live(inventory, metrics, upstream, &live);
+        let Ok(replay) = ingest_live(inventory, metrics, upstream, &live) else {
+            return Some(ConnectionEnd {
+                reason: "live_index_error",
+                restored_authority,
+                full_replay_through: None,
+            });
+        };
         restored_authority |= inventory.read().trusted();
-        if let Ok(Some((from, through))) = replay {
+        if let Some((from, through)) = replay {
             match replay_range(
                 source, inventory, metrics, upstream, shutdown, from, through,
             )
@@ -1089,6 +1095,7 @@ mod tests {
         })
         .await
         .expect("full replay should retry without a second live batch");
+        assert_live_index_error_reconnects(&mut publisher, &metrics).await;
         release_tx.send(()).unwrap();
         replay_server.await.unwrap();
         shutdown_tx.send(()).unwrap();
@@ -1105,6 +1112,36 @@ mod tests {
                 .get_sample_count(),
             1
         );
+    }
+
+    async fn assert_live_index_error_reconnects(publisher: &mut PubSocket, metrics: &Metrics) {
+        // A live index failure must end this recovered connection, even if the
+        // publisher never sends another batch.
+        let conflicting = serde_json::json!({
+            "type": "BlockStored", "block_hashes": [7, 7], "parent_block_hash": null,
+            "token_ids": [1, 2], "block_size": 1, "group_idx": 0,
+            "kv_cache_spec_kind": "mla_attention", "medium": "GPU", "locality": "LOCAL"
+        });
+        publisher
+            .send(message(vec![
+                Bytes::from_static(b"kv"),
+                Bytes::copy_from_slice(&2_u64.to_be_bytes()),
+                Bytes::from(rmp_serde::to_vec(&(1.0, vec![conflicting], 0_u32)).unwrap()),
+            ]))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics
+                .kv_event_reconnects
+                .with_label_values(&["engine", "live_index_error"])
+                .get()
+                == 0.0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a live index error should trigger reconnect");
     }
 
     #[test]

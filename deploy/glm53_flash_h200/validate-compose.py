@@ -125,6 +125,7 @@ expected_env = {
     "RJ_EXACT_ROUTE_MODE": "off",
     "RJ_KV_EVENT_MODE": "off",
     "RJ_SNAPSHOT_ROUTE_MODE": "off",
+    "RJ_UPSTREAM_RANK_PROBE": "all",
     "RJ_IDLE_DRAIN_MODE": "off",
 }
 for key, value in expected_env.items():

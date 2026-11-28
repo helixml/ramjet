@@ -440,7 +440,7 @@ impl SnapshotReconnectOwner {
             let Some(mut active) = self.start_attempt(expected, &mut report, kind) else {
                 continue;
             };
-            let mut published = self.consumer.publication().lock().published_epoch();
+            let mut published = self.consumer.publication().read().published_epoch();
             let mut publication_tick = interval(PUBLICATION_POLL_INTERVAL);
 
             loop {
@@ -492,7 +492,7 @@ impl SnapshotReconnectOwner {
                         ).await {
                             RollOutcome::Active(next) => {
                                 active = next;
-                                published = self.consumer.publication().lock().published_epoch();
+                                published = self.consumer.publication().read().published_epoch();
                                 self.observe_readiness();
                             }
                             RollOutcome::Shutdown => return report,
@@ -510,7 +510,7 @@ impl SnapshotReconnectOwner {
                         break;
                     }
                     _ = publication_tick.tick() => {
-                        let current = self.consumer.publication().lock().published_epoch();
+                        let current = self.consumer.publication().read().published_epoch();
                         if current != published {
                             published = current;
                             if current.is_some() {
@@ -554,10 +554,11 @@ impl SnapshotReconnectOwner {
         let observer = Arc::clone(&self.observer);
         Some(Box::pin(async move {
             let mut observation = AttemptObservation::new(observer, kind);
-            let attempt = async {
+            let outcome = async {
                 validate_socket_client_path(&path, policy).map_err(AttemptEnd::SocketPath)?;
-                let stream = UnixStream::connect(&path)
+                let stream = timeout_at(deadline, UnixStream::connect(&path))
                     .await
+                    .map_err(|_| AttemptEnd::Deadline)?
                     .map_err(|_| AttemptEnd::Connect)?;
                 observation.connected();
                 consumer
@@ -569,10 +570,8 @@ impl SnapshotReconnectOwner {
                     )
                     .await
                     .map_err(AttemptEnd::Consumer)
-            };
-            let outcome = timeout_at(deadline, attempt)
-                .await
-                .unwrap_or(Err(AttemptEnd::Deadline));
+            }
+            .await;
             observation.finish(attempt_result(&outcome));
             outcome
         }))
@@ -582,7 +581,7 @@ impl SnapshotReconnectOwner {
         let ready = self
             .consumer
             .publication()
-            .lock()
+            .read()
             .published_epoch()
             .is_some();
         self.observer
@@ -658,7 +657,7 @@ impl SnapshotReconnectOwner {
                     }
                 }
                 _ = publication_tick.tick() => {
-                    let current = self.consumer.publication().lock().published_epoch();
+                    let current = self.consumer.publication().read().published_epoch();
                     if current.is_some() && current != old_publication {
                         drop(old);
                         self.observe_readiness();
@@ -715,7 +714,7 @@ impl SnapshotReconnectOwner {
                 return false;
             }
         }
-        self.consumer.publication().lock().revoke_authority();
+        self.consumer.publication().write().revoke_authority();
         self.observer
             .observe(SnapshotReconnectEvent::Readiness(false));
         self.expected_incarnation = next;
@@ -1229,7 +1228,7 @@ mod tests {
     ) -> SessionEpoch {
         timeout(Duration::from_secs(1), async {
             loop {
-                if let Some(epoch) = publication.lock().published_epoch()
+                if let Some(epoch) = publication.read().published_epoch()
                     && Some(epoch) != different_from
                 {
                     return epoch;
@@ -1316,7 +1315,7 @@ mod tests {
         assert!(report.connect_failures >= 1);
         assert!(report.attempts_started >= 2);
         assert_eq!(report.shutdown_cancellations, 1);
-        assert!(publication.lock().published_index().is_none());
+        assert!(publication.read().published_index().is_none());
     }
 
     #[tokio::test]
@@ -1505,7 +1504,7 @@ mod tests {
         let report = owner_task.await.unwrap();
         drop(replacement_stream);
         assert_eq!(report.replacement_promotions, 1);
-        assert!(publication.lock().published_index().is_none());
+        assert!(publication.read().published_index().is_none());
     }
 
     #[tokio::test]
@@ -1518,7 +1517,7 @@ mod tests {
         let initial = EngineIncarnationAuthority::new(1, Some(current.clone()));
         let (authority_tx, authority_rx) = watch::channel(initial.clone());
         let (owner, _) = owner_with_authority(
-            config(&directory, Duration::from_secs(1)),
+            config(&directory, Duration::from_millis(150)),
             consumer,
             authority_rx,
         );
@@ -1528,8 +1527,8 @@ mod tests {
         let (active_stream, _) = accept_and_publish_for(&listener, 100, &current).await;
         let epoch = wait_for_epoch(&publication, None).await;
         authority_tx.send(initial).unwrap();
-        sleep(Duration::from_millis(20)).await;
-        assert_eq!(publication.lock().published_epoch(), Some(epoch));
+        sleep(Duration::from_millis(180)).await;
+        assert_eq!(publication.read().published_epoch(), Some(epoch));
         assert!(
             timeout(Duration::from_millis(20), listener.accept())
                 .await
@@ -1574,7 +1573,7 @@ mod tests {
             .send(EngineIncarnationAuthority::new(2, Some(rotated.clone())))
             .unwrap();
         timeout(Duration::from_secs(1), async {
-            while publication.lock().published_epoch().is_some() {
+            while publication.read().published_epoch().is_some() {
                 tokio::task::yield_now().await;
             }
         })
@@ -1653,7 +1652,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(publication.lock().published_index().is_none());
+        assert!(publication.read().published_index().is_none());
 
         let (fresh_stream, fresh_challenge) =
             accept_and_publish_for(&listener, 200, &current).await;
@@ -1700,7 +1699,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(publication.lock().published_index().is_none());
+        assert!(publication.read().published_index().is_none());
         assert!(
             timeout(Duration::from_millis(25), listener.accept())
                 .await

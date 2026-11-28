@@ -121,10 +121,13 @@ def one(index, output):
                         first = first or now
                         last = now
                 usage = event.get("usage") or {}
-                prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
-                completion_tokens = usage.get("completion_tokens", completion_tokens)
+                if usage.get("prompt_tokens") is not None:
+                    prompt_tokens = usage["prompt_tokens"]
+                if usage.get("completion_tokens") is not None:
+                    completion_tokens = usage["completion_tokens"]
                 details = usage.get("prompt_tokens_details") or {}
-                cached_tokens = details.get("cached_tokens", cached_tokens)
+                if details.get("cached_tokens") is not None:
+                    cached_tokens = details["cached_tokens"]
         ended = time.perf_counter()
         output[index] = {
             "ok": bool(first and prompt_tokens > 0 and completion_tokens > 0),
@@ -234,9 +237,9 @@ measurement_wall_seconds = time.perf_counter() - measurement_started
 
 good = [item for item in requests if item.get("ok")]
 decode_rates = [
-    item["completion_tokens"] / item["decode_seconds"]
+    (item["completion_tokens"] - 1) / item["decode_seconds"]
     for item in good
-    if item.get("decode_seconds") and item.get("completion_tokens")
+    if item.get("decode_seconds") and (item.get("completion_tokens") or 0) > 1
 ]
 ttfts = [item["ttft"] for item in good if item.get("ttft") is not None]
 tpots = [item["tpot_ms"] for item in good if item.get("tpot_ms") is not None]

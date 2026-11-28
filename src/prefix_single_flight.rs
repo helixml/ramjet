@@ -110,6 +110,7 @@ pub struct PrefixSingleFlightGuard {
     key: FlightKey,
     generation: u64,
     retarget_allowed: bool,
+    warm: bool,
 }
 
 impl PrefixSingleFlightGuard {
@@ -131,6 +132,28 @@ impl PrefixSingleFlightGuard {
             flight.target = upstream;
         }
     }
+
+    /// Record that the leader observed a warm serving response on its target
+    /// replica. Without this signal, dropping the leader guard tears down the
+    /// flight immediately so new arrivals are not pinned onto a failed replica.
+    pub const fn mark_warm(&mut self) {
+        self.warm = true;
+    }
+
+    /// Remove the flight immediately if this guard is its active leader.
+    pub fn abandon(&mut self) {
+        if !self.retarget_allowed {
+            return;
+        }
+        let mut state = self.state.lock();
+        if state
+            .flights
+            .get(&self.key)
+            .is_some_and(|flight| flight.generation == self.generation)
+        {
+            state.flights.remove(&self.key);
+        }
+    }
 }
 
 impl Drop for PrefixSingleFlightGuard {
@@ -142,7 +165,7 @@ impl Drop for PrefixSingleFlightGuard {
             .filter(|flight| flight.generation == self.generation)
             .is_some_and(|flight| {
                 flight.requests = flight.requests.saturating_sub(1);
-                flight.requests == 0
+                flight.requests == 0 || (self.retarget_allowed && !self.warm)
             });
         if remove {
             state.flights.remove(&self.key);
@@ -189,6 +212,22 @@ impl PrefixSingleFlight {
         PrefixSingleFlightObservation,
         Option<PrefixSingleFlightGuard>,
     ) {
+        self.route_filtered(scope, fingerprints, decision, |_| true)
+    }
+
+    /// Like [`Self::route`], but rejects coalescing onto (or leading a flight
+    /// on) any replica for which `target_allowed(upstream)` returns `false`
+    /// (for example, replicas rejected by long-session anti-crowding).
+    pub fn route_filtered(
+        &self,
+        scope: FlightScope,
+        fingerprints: &[u64],
+        decision: &mut Decision,
+        target_allowed: impl Fn(usize) -> bool,
+    ) -> (
+        PrefixSingleFlightObservation,
+        Option<PrefixSingleFlightGuard>,
+    ) {
         let mode = self.config.mode.label();
         if self.config.mode == PrefixSingleFlightMode::Off {
             return (PrefixSingleFlightObservation::off(), None);
@@ -212,6 +251,13 @@ impl PrefixSingleFlight {
         };
         let mut state = self.state.lock();
         let Some(flight) = state.flights.get_mut(&key) else {
+            let leader_serving = decision
+                .candidate_state
+                .iter()
+                .any(|candidate| candidate.index == leader && candidate.healthy);
+            if !leader_serving || !target_allowed(leader) {
+                return (observation(mode, "unavailable"), None);
+            }
             if state.flights.len() >= self.config.capacity {
                 return (observation(mode, "capacity"), None);
             }
@@ -232,28 +278,26 @@ impl PrefixSingleFlight {
             );
         };
         let (target, generation) = (flight.target, flight.generation);
-        let outcome = if target == leader {
-            "already_home"
-        } else {
-            let target_state = decision.candidate_state.iter().find(|candidate| {
-                candidate.index == target
-                    && candidate.healthy
-                    && decision.candidates.contains(&target)
-            });
-            match (decision.candidate_state.first(), target_state) {
-                (Some(winner), Some(target_state))
-                    if target_state.load_units
-                        <= winner.load_units.saturating_add(self.config.max_load_delta) =>
-                {
-                    if self.config.mode == PrefixSingleFlightMode::Shadow {
-                        "would_move"
-                    } else {
-                        "moved"
-                    }
+        let target_state = decision.candidate_state.iter().find(|candidate| {
+            candidate.index == target
+                && candidate.healthy
+                && decision.candidates.contains(&target)
+                && target_allowed(target)
+        });
+        let outcome = match (decision.candidate_state.first(), target_state) {
+            (_, Some(_)) if target == leader => "already_home",
+            (Some(winner), Some(target_state))
+                if target_state.load_units
+                    <= winner.load_units.saturating_add(self.config.max_load_delta) =>
+            {
+                if self.config.mode == PrefixSingleFlightMode::Shadow {
+                    "would_move"
+                } else {
+                    "moved"
                 }
-                (Some(_), Some(_)) => return (observation(mode, "load_blocked"), None),
-                _ => return (observation(mode, "unavailable"), None),
             }
+            (Some(_), Some(_)) => return (observation(mode, "load_blocked"), None),
+            (_, None) | (None, Some(_)) => return (observation(mode, "unavailable"), None),
         };
         flight.requests = flight.requests.saturating_add(1);
         drop(state);
@@ -272,6 +316,7 @@ impl PrefixSingleFlight {
             key,
             generation,
             retarget_allowed: leader,
+            warm: false,
         }
     }
 }
@@ -544,13 +589,87 @@ mod tests {
         assert_eq!(observation.outcome, "moved");
         assert_eq!(later.candidates[0], 1);
 
-        // Followers still hold the flight open until they finish.
+        // Followers still hold the flight open after a warmed leader finishes.
+        leader_guard.as_mut().unwrap().mark_warm();
         drop(leader_guard);
         assert_eq!(requests(&router), vec![3]);
         drop(home_guard);
         drop(moved_guard);
         drop(later_guard);
         assert!(requests(&router).is_empty());
+    }
+
+    #[test]
+    fn unhealthy_already_home_is_unavailable_and_does_not_hold_flight() {
+        let router = router(PrefixSingleFlightMode::Prefer, 1);
+        let fingerprints = [7, 8, 9];
+        let mut leader = decision(0, [0, 0]);
+        let (_, leader_guard) = route(&router, &fingerprints, &mut leader);
+
+        let mut home = decision(0, [0, 0]);
+        home.candidate_state[0].healthy = false;
+        let (observation, guard) = route(&router, &fingerprints, &mut home);
+        assert_eq!(observation.outcome, "unavailable");
+        assert!(guard.is_none());
+        assert_eq!(requests(&router), vec![1]);
+
+        drop(leader_guard);
+        assert!(requests(&router).is_empty());
+
+        // An unhealthy leader cannot start a new flight either.
+        let mut unhealthy_leader = decision(0, [0, 0]);
+        unhealthy_leader.candidate_state[0].healthy = false;
+        let (observation, guard) = route(&router, &fingerprints, &mut unhealthy_leader);
+        assert_eq!(observation.outcome, "unavailable");
+        assert!(guard.is_none());
+        assert!(requests(&router).is_empty());
+    }
+
+    #[test]
+    fn route_filtered_does_not_move_follower_onto_disallowed_target() {
+        let router = router(PrefixSingleFlightMode::Prefer, 1);
+        let fingerprints = [7, 8, 9];
+        let mut leader = decision(0, [0, 0]);
+        let (_, _leader_guard) = route(&router, &fingerprints, &mut leader);
+
+        let mut follower = decision(1, [0, 0]);
+        let (observation, guard) =
+            router.route_filtered(scope(), &fingerprints, &mut follower, |upstream| {
+                upstream != 0
+            });
+        assert_eq!(observation.outcome, "unavailable");
+        assert_eq!(follower.candidates[0], 1);
+        assert!(guard.is_none());
+    }
+
+    #[test]
+    fn unwarmed_leader_drop_removes_flight_even_with_active_followers() {
+        let router = router(PrefixSingleFlightMode::Prefer, 1);
+        let fingerprints = [7, 8, 9];
+        let mut leader = decision(0, [0, 0]);
+        let (_, leader_guard) = route(&router, &fingerprints, &mut leader);
+
+        let mut follower = decision(1, [0, 0]);
+        let (observation, follower_guard) = route(&router, &fingerprints, &mut follower);
+        assert_eq!(observation.outcome, "moved");
+        assert_eq!(follower.candidates[0], 0);
+        assert_eq!(requests(&router), vec![2]);
+
+        // Leader fails dispatch before observing a warm response: dropping it
+        // clears the flight immediately so new arrivals lead on a fresh replica.
+        drop(leader_guard);
+        assert!(requests(&router).is_empty());
+
+        let mut next = decision(1, [0, 0]);
+        let (observation, _next_guard) = route(&router, &fingerprints, &mut next);
+        assert_eq!(observation.outcome, "leader");
+        assert_eq!(next.candidates[0], 1);
+        assert_eq!(target(&router), 1);
+
+        // Dropping the old follower from generation 1 does not touch generation 2.
+        drop(follower_guard);
+        assert_eq!(requests(&router), vec![1]);
+        assert_eq!(target(&router), 1);
     }
 
     #[test]
