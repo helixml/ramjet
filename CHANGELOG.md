@@ -58,6 +58,30 @@
   serving capacity, and holds the warm floor per configured model. Sleeping
   an engine clears its prefix index, fill horizon, and long-session
   residents; waking and unknown engines keep their park slot.
+- Second-pass audit fixes across snapshot, routing, hot-path, telemetry, and
+  deploy/bench. Snapshot `attempt_timeout` now bounds bootstrap and
+  installation only while live tails send authenticated `Identity` keepalives,
+  `SharedSnapshotPublication` uses an `RwLock`, `DigestKvIndex` allows
+  re-storing evicted interior nodes under a new hash, direct KV consumers
+  reconnect on live index errors, and healthy 15 s probes preserve
+  `RuntimeAttestation` readiness and revision (with starvation-suppressed
+  timeouts preserving attestation and Solomon skipping OpenAI rank probes).
+  `AffinityBasis::Relative` keeps strictly trailing peers below the leader even
+  when a cold replica widens the spread, `LongSessions` tracks RAII in-flight
+  reservations and coordinates with `PrefixSingleFlight`, only 2xx responses
+  count as serving-success evidence, engine parking tracks lifetime host-RAM
+  slots and handles unsupported `/sleep` endpoints without permanent fencing,
+  `Utilization` drain scales per model group, and content-part flattening
+  preserves empty/metadata arrays and joins parts with `\n`. Prompt
+  canonicalization stops writing at `max_bytes`, unchanged ingress bodies reuse
+  `Bytes` zero-copy, SSE usage uses typed parsing with a 4 MiB response
+  inspection cap, `/v1/responses` and Anthropic prompt/cached token accounting
+  are fixed, non-streaming requests no longer pollute `decode_tps`/`tpot`, and
+  journal, adaptive, and `DSpark` guard writes run off Tokio workers alongside
+  machine-view WebSocket slot-leak, UTF-8 truncation, and NVMe multipath fixes.
+  Deployment stacks add `RJ_KV_EVENT_PUBLISHER_BUFFER_STEPS` /
+  `RJ_SNAPSHOT_PUBLISHER_BUFFER_STEPS`, `RJ_UPSTREAM_RANK_PROBE=all`, and free
+  duplicate FP8 weights in `patch_bf16_dense.py`.
 
 ## 0.10.0 — 2026-10-26
 
