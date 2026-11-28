@@ -292,18 +292,71 @@ class AgentTraceTest(unittest.TestCase):
             prompt_token_tolerance_min=10,
             prompt_token_tolerance_pct=1,
         )
-        execute.return_value = {"ok": True, "prompt_tokens": 2049}
+        execute.return_value = [{"ok": True, "prompt_tokens": 2049}]
         result = _execute_shape(args, parsed, 0, build_case(parsed, 0, "salt"), 0)
         self.assertTrue(result["protocol_valid"])
         self.assertTrue(result["shape_valid"])
         self.assertTrue(result["ok"])
         self.assertEqual(result["prompt_token_delta"], 1)
 
-        execute.return_value = {"ok": True, "prompt_tokens": 4096}
+        execute.return_value = [{"ok": True, "prompt_tokens": 4096}]
         result = _execute_shape(args, parsed, 0, build_case(parsed, 0, "salt"), 0)
         self.assertTrue(result["protocol_valid"])
         self.assertFalse(result["shape_valid"])
         self.assertFalse(result["ok"])
+
+    @mock.patch("agent_trace.execute_case")
+    def test_execution_aggregates_multi_turn_and_empty_results(self, execute):
+        parsed = parse_shape(shape(), 1)
+        args = types.SimpleNamespace(
+            base="http://invalid",
+            model="model",
+            token="token",
+            timeout=1,
+            prompt_token_tolerance_min=10,
+            prompt_token_tolerance_pct=1,
+        )
+        execute.return_value = [
+            {
+                "ok": True,
+                "protocol_errors": [],
+                "prompt_tokens": 2048,
+                "cached_tokens": 1024,
+                "completion_tokens": 30,
+                "ttft_ms": 12.5,
+                "mean_itl_ms": 2.0,
+                "wall_ms": 100.0,
+            },
+            {
+                "ok": False,
+                "protocol_errors": ["missing tool call"],
+                "prompt_tokens": 2200,
+                "cached_tokens": 2048,
+                "completion_tokens": 40,
+                "ttft_ms": 8.0,
+                "mean_itl_ms": 4.0,
+                "wall_ms": 150.0,
+            },
+        ]
+        result = _execute_shape(args, parsed, 0, build_case(parsed, 0, "salt"), 0)
+        self.assertFalse(result["protocol_valid"])
+        self.assertTrue(result["shape_valid"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["turns"], 2)
+        self.assertEqual(result["prompt_token_delta"], 0)
+        self.assertEqual(result["prompt_tokens"], 4248)
+        self.assertEqual(result["cached_tokens"], 3072)
+        self.assertEqual(result["completion_tokens"], 70)
+        self.assertEqual(result["ttft_ms"], 12.5)
+        self.assertEqual(result["mean_itl_ms"], 3.0)
+        self.assertEqual(result["wall_ms"], 250.0)
+        self.assertEqual(result["protocol_errors"], ["missing tool call"])
+
+        execute.return_value = []
+        empty = _execute_shape(args, parsed, 1, build_case(parsed, 1, "salt"), 0)
+        self.assertFalse(empty["protocol_valid"])
+        self.assertFalse(empty["shape_valid"])
+        self.assertFalse(empty["ok"])
 
     @mock.patch("agent_trace.time.sleep")
     @mock.patch("agent_trace.load_metadata")
@@ -321,16 +374,18 @@ class AgentTraceTest(unittest.TestCase):
             ),
         ]
         private = PrivateTrace(records)
-        execute.side_effect = lambda *_args: {
-            "ok": True,
-            "protocol_errors": [],
-            "route": "0",
-            "prompt_tokens": 2048,
-            "cached_tokens": 1024,
-            "completion_tokens": 192,
-            "ttft_ms": 10.0,
-            "mean_itl_ms": 2.0,
-        }
+        execute.side_effect = lambda *_args: [
+            {
+                "ok": True,
+                "protocol_errors": [],
+                "route": "0",
+                "prompt_tokens": 2048,
+                "cached_tokens": 1024,
+                "completion_tokens": 192,
+                "ttft_ms": 10.0,
+                "mean_itl_ms": 2.0,
+            }
+        ]
         tokenize.return_value = 64
         metadata.return_value = {"gpu_count": 8, "engine_image": "safe"}
         args = types.SimpleNamespace(

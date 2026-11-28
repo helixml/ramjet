@@ -9,7 +9,7 @@ The client-facing model ID remains `qwen3.8-flash-next`. The checkpoint
 manifest is `swift15-model-manifest.json` (verified manifest SHA-256
 `de956cabfc92ef5cd382e2557d03aa22d25fb57be3fe9048ed844d6863800287`).
 The canonical `docker-compose.yaml` has SHA-256
-`cb37d61753fcc7f95b4b279a6505a9083b11d9bf16cee3acddadb5d7f365e065`
+`924ed381848a895868bb951e9908ca37f93ec824d888e68bf304c4aea6439855`
 and pins these weights and the existing vLLM image. Its admitted Qwen A shape
 is TP4, 16 GB KV cache per rank, 16 sequences,
 4,096 batched tokens, and 262,144 maximum model tokens.
@@ -313,7 +313,7 @@ the node06 `qwen38_glm53_kev` shared stack on 2026-10-26 (see
 or rollback renders must carry an explicit immutable `LB_IMAGE` override on
 every `docker compose` invocation, including cleanup traps; ordinary
 production renders use the released default. The canonical Compose SHA-256 is
-`cb37d61753fcc7f95b4b279a6505a9083b11d9bf16cee3acddadb5d7f365e065`; the
+`924ed381848a895868bb951e9908ca37f93ec824d888e68bf304c4aea6439855`; the
 Swift-transition render with the `rust-0c7c7bc` default was
 `9f81085ccaf2b385d32a58ae12aaf6fdfe2e7991b831fe6c6dca193dfbc7054e`; the
 previous released-default render was

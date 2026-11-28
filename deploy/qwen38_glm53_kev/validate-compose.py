@@ -91,6 +91,9 @@ def validate(document: dict) -> None:
         "http://glm53-unc-fp8:8000",
         "RJ_UPSTREAM_MODELS": "glm-5.3-flash,glm-5.3-flash,glm-5.3-flash-uncensored",
         "RJ_UPSTREAM_APIS": "openai,openai,openai",
+        "RJ_ROUTE_AFFINITY_BASIS": "relative",
+        "RJ_UPSTREAM_RANK_PROBE": "all",
+        "RJ_MACHINEVIEW_UPSTREAM_GPUS": "4,5;6,7;0,1,2,3",
     }
     for key, value in expected.items():
         if environment.get(key) != value:
@@ -141,7 +144,7 @@ def validate(document: dict) -> None:
         fail("host telemetry needs exactly one read-only / mount at RJ_MACHINEVIEW_HOST_ROOT")
     # The LB may read GPU telemetry but must never be able to run CUDA work.
     devices = lb.get("deploy", {}).get("resources", {}).get("reservations", {}).get("devices", [])
-    if len(devices) != 1 or sorted(devices[0].get("capabilities", [])) != ["gpu", "utility"]:
+    if len(devices) != 1 or sorted(devices[0].get("capabilities", [])) != ["utility"]:
         fail("Ramjet GPU access must be exactly the nvidia utility capability")
     if set(lb.get("networks", {})) != {
         "qwen-engine",

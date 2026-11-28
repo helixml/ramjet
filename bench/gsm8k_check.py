@@ -19,15 +19,25 @@ import time
 import urllib.request
 
 INSTRUCTION = "Solve the problem. End your reply with: The answer is N"
-ANSWER_RE = re.compile(r"answer is\s*\$?\s*(-?[\d,]*\.?\d+)", re.IGNORECASE)
+ANSWER_RE = re.compile(
+    r"(?:answer\s+is\s*:?\s*(?:[*`$]|\\boxed\{\s*)*|\\boxed\{\s*)\s*\$?\s*(-?[\d,]*\.?\d+)",
+    re.IGNORECASE,
+)
 NUMBER_RE = re.compile(r"-?[\d,]*\.?\d+")
 
 
 def normalize(number: str) -> str:
-    value = number.replace(",", "").rstrip(".")
+    value = number.strip().replace(",", "").rstrip(".")
     if "." in value:
         value = value.rstrip("0").rstrip(".")
-    return value.lstrip("+") or "0"
+    value = value.lstrip("+")
+    if value in ("", "-", "-0"):
+        return "0"
+    if value.startswith("-") and value[1:].lstrip("0") == "":
+        return "0"
+    if value.lstrip("0") == "":
+        return "0"
+    return value
 
 
 def gold_answer(answer: str) -> str:
@@ -65,17 +75,18 @@ def run_one(index: int, item: dict, args) -> dict:
     gold = gold_answer(item["answer"])
     try:
         response = ask(args.base, args.model, item["question"], args)
+        choice = response["choices"][0]
+        predicted = extract_answer((choice.get("message") or {}).get("content") or "")
+        usage = response.get("usage") or {}
     except Exception as error:  # noqa: BLE001 - recorded as a failed question
         return {"index": index, "gold": gold, "error": type(error).__name__}
-    choice = response["choices"][0]
-    predicted = extract_answer(choice["message"].get("content") or "")
     return {
         "index": index,
         "gold": gold,
         "predicted": predicted,
         "correct": predicted == gold,
         "finish_reason": choice.get("finish_reason"),
-        "completion_tokens": response.get("usage", {}).get("completion_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
     }
 
 

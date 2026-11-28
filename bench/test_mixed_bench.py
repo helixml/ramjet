@@ -19,6 +19,8 @@ class MetricsState:
         serves_requests=False,
         fault=None,
         omit_spec=False,
+        no_spec=False,
+        null_cached=False,
         running=0,
         waiting=0,
         kv_cache_usage=0.25,
@@ -26,6 +28,8 @@ class MetricsState:
         self.serves_requests = serves_requests
         self.fault = fault
         self.omit_spec = omit_spec
+        self.no_spec = no_spec
+        self.null_cached = null_cached
         self.running = running
         self.waiting = waiting
         self.kv_cache_usage = kv_cache_usage
@@ -64,14 +68,24 @@ class BenchmarkHandler(BaseHTTPRequestHandler):
         )
         prompt = request["messages"][0]["content"]
         self.state.add_request()
+        cached_val = None if self.state.null_cached else 0
         events = (
-            {"choices": [{"delta": {"content": "x"}}]},
+            {
+                "choices": [{"delta": {"content": "x"}}],
+                "usage": {
+                    "prompt_tokens": None,
+                    "completion_tokens": None,
+                    "prompt_tokens_details": {"cached_tokens": None},
+                }
+                if self.state.null_cached
+                else None,
+            },
             {
                 "choices": [{"delta": {"content": "y"}}],
                 "usage": {
                     "prompt_tokens": 10,
                     "completion_tokens": 2,
-                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "prompt_tokens_details": {"cached_tokens": cached_val},
                 },
             },
         )
@@ -120,13 +134,21 @@ class BenchmarkHandler(BaseHTTPRequestHandler):
             "vllm:spec_decode_num_draft_tokens_total": 3 * calls,
             "vllm:spec_decode_num_accepted_tokens_total": 2 * calls,
         }
-        if self.state.omit_spec:
+        if self.state.no_spec:
+            for key in (
+                "vllm:spec_decode_num_drafts_total",
+                "vllm:spec_decode_num_draft_tokens_total",
+                "vllm:spec_decode_num_accepted_tokens_total",
+            ):
+                values.pop(key)
+        elif self.state.omit_spec:
             values.pop("vllm:spec_decode_num_draft_tokens_total")
         lines = [f'{name}{{model_name="model"}} {value}\n' for name, value in values.items()]
-        lines.append(
-            'vllm:spec_decode_num_accepted_tokens_per_pos_total{'
-            f'model_name="model",position="0"}} {2 * calls}\n'
-        )
+        if not self.state.no_spec:
+            lines.append(
+                'vllm:spec_decode_num_accepted_tokens_per_pos_total{'
+                f'model_name="model",position="0"}} {2 * calls}\n'
+            )
         body = "".join(lines).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
@@ -145,17 +167,29 @@ class MixedBenchTest(unittest.TestCase):
         return server, thread
 
     def run_benchmark(
-        self, *, fault=None, omit_spec=False, multi=True, require=True
+        self,
+        *,
+        fault=None,
+        omit_spec=False,
+        no_spec=False,
+        null_cached=False,
+        spec_mode=None,
+        multi=True,
+        require=True,
     ):
         primary = MetricsState(
             serves_requests=True,
             fault=fault,
             omit_spec=omit_spec,
+            no_spec=no_spec,
+            null_cached=null_cached,
             running=1,
             waiting=2,
             kv_cache_usage=0.25,
         )
-        secondary = MetricsState(running=3, waiting=4, kv_cache_usage=0.75)
+        secondary = MetricsState(
+            no_spec=no_spec, running=3, waiting=4, kv_cache_usage=0.75
+        )
         primary.request_targets = [primary, secondary] if multi else [primary]
         servers = [self.start_server(primary), self.start_server(secondary)]
         primary_url = f"http://127.0.0.1:{servers[0][0].server_port}"
@@ -163,12 +197,15 @@ class MixedBenchTest(unittest.TestCase):
         environment = {**os.environ}
         environment.pop("METRICS_URL", None)
         environment.pop("METRICS_URLS", None)
+        environment.pop("BENCH_SPEC_MODE", None)
         environment.update(
             BENCH_TOKEN="test-only",
             MIXED_LEAD_MS="0",
             METRICS_INTERVAL="0.001",
             SALT="test-only",
         )
+        if spec_mode is not None:
+            environment["BENCH_SPEC_MODE"] = spec_mode
         if require:
             environment["BENCH_REQUIRE_RECONCILED_SPECULATION"] = "1"
         else:
@@ -299,6 +336,17 @@ class MixedBenchTest(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires METRICS_URLS or METRICS_URL", result.stderr)
+
+    def test_disabled_spec_mode_and_null_cached_tokens_reconcile(self):
+        result = self.run_benchmark(
+            no_spec=True, null_cached=True, spec_mode="disabled", require=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["speculative"]["state"], "disabled")
+        self.assertTrue(report["speculative"]["reconciled"])
+        self.assertTrue(report["reconciliation"]["reconciled"])
+        self.assertEqual(report["prefill_cached_tokens_max"], 0)
 
 
 if __name__ == "__main__":

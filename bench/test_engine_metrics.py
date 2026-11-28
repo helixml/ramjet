@@ -1,6 +1,8 @@
+import math
 import unittest
 
 from engine_metrics import (
+    PeakSampler,
     aggregate_deltas,
     cache_usage,
     delta,
@@ -265,6 +267,27 @@ vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="4"} 2
 vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="999"} 9
 '''
         self.assertEqual(position_values(body), {0: 7, 4: 2})
+
+    def test_prometheus_parser_handles_quoted_braces_timestamps_and_special_floats(self):
+        body = '''
+vllm:num_requests_waiting{engine="0",meta="a}b"} 2 1700000000123
+vllm:num_requests_waiting{engine="1",meta="escaped\\"quote}here"} 3 1700000000456
+vllm:spec_decode_num_accepted_tokens_per_pos_total{meta="x}y",position="1"} 5 1700000000789
+vllm:nan_metric{engine="0"} NaN
+vllm:pinf_metric +Inf 1700000000999
+vllm:ninf_metric -Inf
+'''
+        self.assertEqual(metric_value(body, "vllm:num_requests_waiting"), 5.0)
+        self.assertEqual(
+            metric_value(body, "vllm:num_requests_waiting", {"meta": "a}b"}), 2.0
+        )
+        self.assertEqual(position_values(body), {1: 5.0})
+        self.assertTrue(math.isnan(metric_value(body, "vllm:nan_metric")))
+        self.assertEqual(metric_value(body, "vllm:pinf_metric"), math.inf)
+        self.assertEqual(metric_value(body, "vllm:ninf_metric"), -math.inf)
+
+    def test_peak_sampler_defaults_to_4hz_interval(self):
+        self.assertEqual(PeakSampler("http://unused").interval, 0.25)
 
 
 if __name__ == "__main__":

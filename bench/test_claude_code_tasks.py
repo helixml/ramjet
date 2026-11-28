@@ -261,6 +261,51 @@ class RunPathTest(unittest.TestCase):
                 cct.main(argv)
         self.assertEqual(output.read_text(), "previous run\n")
 
+    def test_parse_claude_result_scans_past_trailing_non_result_json_lines(self):
+        first = dict(RESULT, num_turns=3)
+        second = dict(RESULT, num_turns=9)
+        stdout = "\n".join(
+            [
+                json.dumps(first),
+                json.dumps(second),
+                json.dumps({"type": "telemetry", "ok": True}),
+                "42",
+            ]
+        )
+        self.assertEqual(cct.parse_claude_result(stdout)["num_turns"], 9)
+
+    def test_workspace_changes_handles_spaces_and_git_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            home = root / "home"
+            cct.prepare_home(home)
+            ws = root / "work"
+            env = cct.clean_env(home, root)
+            base = cct.prepare_workspace("lru_cache", ws, env)
+            (ws / "my new file.py").write_text("x = 1\n")
+            names, diff = cct.workspace_changes(ws, base, env)
+            self.assertEqual(names, ["my new file.py"])
+            self.assertIn("my new file.py", diff)
+            # Corrupt/remove .git to trigger subprocess.CalledProcessError
+            import shutil
+
+            shutil.rmtree(ws / ".git")
+            names_err, diff_err = cct.workspace_changes(ws, base, env)
+            self.assertEqual((names_err, diff_err), ([], ""))
+
+    def test_run_bounded_does_not_signal_exited_process_in_finally(self):
+        with mock.patch.object(cct, "signal_group") as mock_signal:
+            code, stdout, _, timed_out = cct.run_bounded(
+                [sys.executable, "-c", "print('ok')"],
+                cwd=self.root,
+                env=os.environ.copy(),
+                timeout=10,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout.strip(), "ok")
+        self.assertFalse(timed_out)
+        mock_signal.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

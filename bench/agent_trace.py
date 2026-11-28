@@ -574,7 +574,7 @@ def _execute_shape(args, shape, ordinal, case, queued_at):
         "seed": shape.sampling.seed,
         "reasoning_effort": shape.sampling.reasoning_effort,
     }
-    result = execute_case(
+    turns = execute_case(
         args.base,
         args.model,
         args.token,
@@ -583,8 +583,37 @@ def _execute_shape(args, shape, ordinal, case, queued_at):
         args.timeout,
         ordinal,
     )
-    protocol_valid = result.get("ok", False)
-    actual = result.get("prompt_tokens")
+    if not turns:
+        result = {"ok": False, "protocol_errors": ["empty execute_case result"]}
+        actual = None
+    elif len(turns) == 1:
+        result = dict(turns[0])
+        actual = result.get("prompt_tokens")
+    else:
+        result = dict(turns[-1])
+        actual = turns[0].get("prompt_tokens")
+        result["ok"] = all(turn.get("ok", False) for turn in turns)
+        result["protocol_errors"] = [
+            err for turn in turns for err in (turn.get("protocol_errors") or [])
+        ]
+        result["turns"] = len(turns)
+        result["prompt_tokens"] = sum(turn.get("prompt_tokens") or 0 for turn in turns)
+        result["cached_tokens"] = sum(turn.get("cached_tokens") or 0 for turn in turns)
+        result["completion_tokens"] = sum(
+            turn.get("completion_tokens") or 0 for turn in turns
+        )
+        ttfts = [turn["ttft_ms"] for turn in turns if turn.get("ttft_ms") is not None]
+        itls = [
+            turn["mean_itl_ms"]
+            for turn in turns
+            if turn.get("mean_itl_ms") is not None
+        ]
+        result["ttft_ms"] = ttfts[0] if ttfts else None
+        result["mean_itl_ms"] = round(statistics.mean(itls), 2) if itls else None
+        walls = [turn["wall_ms"] for turn in turns if turn.get("wall_ms") is not None]
+        if walls:
+            result["wall_ms"] = round(sum(walls), 1)
+    protocol_valid = bool(result.get("ok", False))
     allowed_delta = max(
         args.prompt_token_tolerance_min,
         math.ceil(shape.prompt_tokens * args.prompt_token_tolerance_pct / 100),
@@ -649,9 +678,9 @@ def command_run(args):
     shape_good = [record for record in records if record["shape_valid"]]
     ttfts = [record["ttft_ms"] for record in records if record.get("ttft_ms") is not None]
     itls = [record["mean_itl_ms"] for record in records if record.get("mean_itl_ms") is not None]
-    completion = sum(record.get("completion_tokens", 0) for record in records)
-    prompt = sum(record.get("prompt_tokens", 0) for record in records)
-    cached = sum(record.get("cached_tokens", 0) for record in records)
+    completion = sum(record.get("completion_tokens") or 0 for record in records)
+    prompt = sum(record.get("prompt_tokens") or 0 for record in records)
+    cached = sum(record.get("cached_tokens") or 0 for record in records)
     summary = {
         "type": "summary",
         "schema_version": 1,

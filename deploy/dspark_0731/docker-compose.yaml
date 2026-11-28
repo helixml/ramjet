@@ -114,6 +114,7 @@ services:
       # 8K recovery envelope; older generations remain fenced/observe-only.
       RJ_KV_EVENT_REPLAY_LIMIT: ${RJ_KV_EVENT_REPLAY_LIMIT:-8192}
       RJ_KV_EVENT_REPLAY_TAIL_LIMIT: ${RJ_KV_EVENT_REPLAY_TAIL_LIMIT:-64}
+      RJ_KV_EVENT_PUBLISHER_BUFFER_STEPS: ${RJ_KV_EVENT_PUBLISHER_BUFFER_STEPS:-10000}
       # Valid in-envelope replay stays fail-closed at one total deadline;
       # snapshot/tree-dump recovery replaces replay for older generations.
       RJ_KV_EVENT_TIMEOUT_MS: ${RJ_KV_EVENT_TIMEOUT_MS:-180000}

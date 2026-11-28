@@ -16,6 +16,8 @@ class FrontierHandler(BaseHTTPRequestHandler):
     metrics_calls = 0
     contaminate = False
     backend = "vllm"
+    no_spec = False
+    null_cached = False
     ignore_eos_values = []
 
     def log_message(self, _format, *_args):
@@ -35,7 +37,9 @@ class FrontierHandler(BaseHTTPRequestHandler):
             "usage": {
                 "prompt_tokens": 10,
                 "completion_tokens": 2,
-                "prompt_tokens_details": {"cached_tokens": 0},
+                "prompt_tokens_details": {
+                    "cached_tokens": None if self.__class__.null_cached else 0
+                },
             },
         }
         body = b"data: " + json.dumps(event).encode() + b"\n\ndata: [DONE]\n\n"
@@ -67,10 +71,15 @@ class FrontierHandler(BaseHTTPRequestHandler):
                 "vllm:prompt_tokens_cached_total": 0,
                 "vllm:generation_tokens_total": 2 * calls + contamination,
                 "vllm:request_success_total": calls,
-                "vllm:spec_decode_num_drafts_total": calls,
-                "vllm:spec_decode_num_draft_tokens_total": 3 * calls,
-                "vllm:spec_decode_num_accepted_tokens_total": 2 * calls,
             }
+            if not self.__class__.no_spec:
+                values.update(
+                    {
+                        "vllm:spec_decode_num_drafts_total": calls,
+                        "vllm:spec_decode_num_draft_tokens_total": 3 * calls,
+                        "vllm:spec_decode_num_accepted_tokens_total": 2 * calls,
+                    }
+                )
         body = "".join(
             f'{name}{{model_name="model"}} {value}\n'
             for name, value in values.items()
@@ -83,11 +92,22 @@ class FrontierHandler(BaseHTTPRequestHandler):
 
 
 class ContextFrontierTest(unittest.TestCase):
-    def run_frontier(self, *, contaminate=False, backend="vllm"):
+    def run_frontier(
+        self,
+        *,
+        contaminate=False,
+        backend="vllm",
+        no_spec=False,
+        null_cached=False,
+        spec_mode=None,
+        include_v1=True,
+    ):
         FrontierHandler.request_calls = 0
         FrontierHandler.metrics_calls = 0
         FrontierHandler.contaminate = contaminate
         FrontierHandler.backend = backend
+        FrontierHandler.no_spec = no_spec
+        FrontierHandler.null_cached = null_cached
         FrontierHandler.ignore_eos_values = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), FrontierHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -103,9 +123,18 @@ class ContextFrontierTest(unittest.TestCase):
             "BENCH_IGNORE_EOS": "1",
             "SALT": "test-only",
         }
+        environment.pop("BENCH_SPEC_MODE", None)
+        if spec_mode is not None:
+            environment["BENCH_SPEC_MODE"] = spec_mode
         try:
             return subprocess.run(
-                [sys.executable, str(SCRIPT), base + "/v1", "model", "2"],
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    base + "/v1" if include_v1 else base,
+                    "model",
+                    "2",
+                ],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -177,6 +206,21 @@ class ContextFrontierTest(unittest.TestCase):
             self.assertEqual(reconciliation["speculation"]["state"], "unavailable")
             self.assertFalse(reconciliation["speculation"]["reconciled"])
             self.assertIsNone(report[f"{phase}_dspark"])
+
+    def test_base_without_v1_disabled_spec_mode_and_null_cached_tokens(self):
+        result = self.run_frontier(
+            no_spec=True,
+            null_cached=True,
+            spec_mode="disabled",
+            include_v1=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.report(result)
+        for phase in ("cold", "warm"):
+            reconciliation = report[f"{phase}_reconciliation"]
+            self.assertTrue(reconciliation["reconciled"])
+            self.assertEqual(reconciliation["speculation"]["state"], "disabled")
+            self.assertTrue(reconciliation["speculation"]["reconciled"])
 
 
 if __name__ == "__main__":

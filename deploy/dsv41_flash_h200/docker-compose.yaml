@@ -209,4 +209,5 @@ services:
       RJ_KV_EVENT_MODE: "off"
       RJ_SNAPSHOT_ROUTE_MODE: "off"
       RJ_UPSTREAM_ADMISSION_MODE: http
+      RJ_UPSTREAM_RANK_PROBE: ${RJ_UPSTREAM_RANK_PROBE:-all}
       RJ_IDLE_DRAIN_MODE: "off"

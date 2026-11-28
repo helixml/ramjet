@@ -53,12 +53,15 @@ METRICS_URLS = [
 ]
 SALT = os.environ.get("SALT") or str(time.time_ns())
 TIMEOUT = float(os.environ.get("BENCH_TIMEOUT", "900"))
+SPEC_MODE = os.environ.get("BENCH_SPEC_MODE", "enabled").strip().lower()
 REQUIRE_RECONCILED = os.environ.get(
     "BENCH_REQUIRE_RECONCILED_SPECULATION", "0"
 )
 
 if not TOKEN:
     raise SystemExit("set BENCH_TOKEN or VLLM_API_KEY")
+if SPEC_MODE not in {"enabled", "disabled"}:
+    raise SystemExit("BENCH_SPEC_MODE must be enabled or disabled")
 if RUNS <= 0 or MAX_OUTPUT_TOKENS <= 1 or not TARGETS or min(TARGETS) <= 0:
     raise SystemExit("runs and contexts must be positive; MAX_OUTPUT_TOKENS must exceed 1")
 if REQUIRE_RECONCILED not in {"0", "1"}:
@@ -122,8 +125,9 @@ def request(prompt, max_tokens=MAX_OUTPUT_TOKENS):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    endpoint = BASE + "/chat/completions" if BASE.endswith("/v1") else BASE + "/v1/chat/completions"
     req = urllib.request.Request(
-        BASE + "/chat/completions",
+        endpoint,
         data=json.dumps(body).encode(),
         headers={
             "Authorization": "Bearer " + TOKEN,
@@ -154,10 +158,13 @@ def request(prompt, max_tokens=MAX_OUTPUT_TOKENS):
                         first = first or now
                         last = now
                 usage = event.get("usage") or {}
-                prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
-                completion_tokens = usage.get("completion_tokens", completion_tokens)
+                if usage.get("prompt_tokens") is not None:
+                    prompt_tokens = usage["prompt_tokens"]
+                if usage.get("completion_tokens") is not None:
+                    completion_tokens = usage["completion_tokens"]
                 details = usage.get("prompt_tokens_details") or {}
-                cached_tokens = details.get("cached_tokens", cached_tokens)
+                if details.get("cached_tokens") is not None:
+                    cached_tokens = details["cached_tokens"]
         ended = time.perf_counter()
         if first is None or prompt_tokens <= 0 or completion_tokens <= 0:
             raise RuntimeError("response omitted generated tokens or final usage")
@@ -249,7 +256,7 @@ def reconcile(samples, before, after):
         after,
         client["generation_tokens"],
         client["requests"],
-        expected_enabled=True if backend == "vllm" else None,
+        expected_enabled=(SPEC_MODE == "enabled") if backend == "vllm" else None,
     )
     engine = {key: None for key in client}
     if before is not None and after is not None:

@@ -79,13 +79,22 @@ def percentile(values, q):
 class Client:
     def __init__(self, base, token, timeout):
         parsed = urllib.parse.urlsplit(base)
-        self.host, self.port = parsed.hostname, parsed.port or 80
+        self.scheme = (parsed.scheme or "http").lower()
+        if self.scheme not in ("http", "https"):
+            raise ValueError(f"unsupported URL scheme: {self.scheme}")
+        default_port = 443 if self.scheme == "https" else 80
+        self.host, self.port = parsed.hostname, parsed.port or default_port
         self.prefix = parsed.path.rstrip("/")
         self.token = token
         self.timeout = timeout
 
     def chat(self, body):
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        conn_cls = (
+            http.client.HTTPSConnection
+            if self.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        conn = conn_cls(self.host, self.port, timeout=self.timeout)
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -112,11 +121,13 @@ class Client:
                 for choice in event.get("choices") or []:
                     delta = choice.get("delta") or {}
                     # vLLM renamed the streamed reasoning field from
-                    # `reasoning_content` to `reasoning`; count either, or a
-                    # thinking model's TTFT silently becomes "time until it
-                    # stopped thinking".
+                    # `reasoning_content` to `reasoning`; count either (and
+                    # tool_calls), or TTFT silently becomes "time until text".
                     if first is None and (
-                        delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")
+                        delta.get("content")
+                        or delta.get("reasoning_content")
+                        or delta.get("reasoning")
+                        or delta.get("tool_calls")
                     ):
                         first = time.perf_counter()
                     if delta.get("content"):
@@ -142,6 +153,7 @@ class Swarm:
         self.lock = threading.Lock()
         self.records = []
         self.tasks = []
+        self.subagent_threads = []
         self.out = open(args.requests_jsonl, "a") if args.requests_jsonl else None
         self.started = None
         self.stop_at = None
@@ -168,7 +180,7 @@ class Swarm:
         """Measure prompt tokens per filler word through the endpoint."""
         rng = random.Random(f"{self.args.salt}:calibrate")
         words = 4000
-        text = " ".join(rng.choice(WORDS) if i % 13 else f"{rng.randrange(10**5)};\n" for i in range(words))
+        text = Filler(1.0).text(rng, words)
         body = {
             "model": self.args.model,
             "messages": [{"role": "user", "content": text}],
@@ -179,7 +191,7 @@ class Swarm:
         result = self.client.chat(body)
         tokens = result["usage"].get("prompt_tokens") or words
         self.filler.words_per_token = words / tokens
-        return tokens / words
+        return tokens / len(text.split())
 
     # ---- request plumbing ----------------------------------------------
     def emit(self, record):
@@ -308,11 +320,14 @@ class Swarm:
                 reply, context = reply
                 if rng.random() < a.subagent_share:
                     for k in range(rng.randint(1, a.max_subagents)):
-                        threading.Thread(
+                        sub_thread = threading.Thread(
                             target=self.subagent,
                             args=(dev, task, harness, f"sub:{dev}:{task}:{turn}:{k}", turn),
                             daemon=True,
-                        ).start()
+                        )
+                        with self.lock:
+                            self.subagent_threads.append(sub_thread)
+                        sub_thread.start()
                 messages.append({"role": "assistant", "content": reply})
                 messages.append({"role": "user", "content": "Tool result: " + self.filler.text(trng, self.tool_tokens(rng))})
                 if context >= a.compact_at:
@@ -353,10 +368,16 @@ class Swarm:
             thread.start()
         for thread in threads:
             thread.join()
-        time.sleep(1.0)  # let straggling sub-agents record
+        with self.lock:
+            subagents = list(self.subagent_threads)
+        for thread in subagents:
+            thread.join()
         wall = time.perf_counter() - self.started
-        if self.out:
-            self.out.close()
+        with self.lock:
+            out = self.out
+            self.out = None
+        if out:
+            out.close()
         return self.summary(wall, ratio)
 
     # ---- reporting --------------------------------------------------------
@@ -422,7 +443,7 @@ class Swarm:
             "max_prompt_tokens": max((r["prompt_tokens"] for r in ok), default=None),
             "ttft": pct([r["ttft"] for r in agent]),
             "ttft_subagent": pct([r["ttft"] for r in ok if r["kind"] == "subagent"]),
-            "tpot": pct([r["tpot"] for r in ok if r.get("tpot")]),
+            "tpot": pct([r["tpot"] for r in ok if r.get("tpot") is not None]),
             "e2e": pct([r["e2e"] for r in agent]),
             "slo_goodput": slo,
             "by_context": buckets,

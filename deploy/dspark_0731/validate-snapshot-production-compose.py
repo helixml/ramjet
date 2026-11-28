@@ -376,6 +376,7 @@ def validate_companion(engine: str, domain: dict[str, str], service: dict[str, A
         "RJ_SNAPSHOT_ATTENTION_KIND": "mla",
         "RJ_SNAPSHOT_LIVE_ENDPOINTS": f"tcp://{domain['engine']}:5557",
         "RJ_SNAPSHOT_REPLAY_ENDPOINTS": f"tcp://{domain['engine']}:5558",
+        "RJ_SNAPSHOT_PUBLISHER_BUFFER_STEPS": "10000",
         "RJ_SNAPSHOT_METRICS_GROUP_GID": domain["metrics_gid"],
     }
     for key, value in exact.items():
