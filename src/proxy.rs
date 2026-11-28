@@ -2696,18 +2696,20 @@ impl Proxy {
                 .output_size
                 .with_label_values(&[endpoint])
                 .observe(value);
-            let decode = first_token.map_or(elapsed, |first| elapsed.saturating_sub(first));
-            if decode > Duration::from_millis(500) && value > 8.0 {
-                self.inner
-                    .metrics
-                    .decode_tps
-                    .with_label_values(&[endpoint])
-                    .observe(value / decode.as_secs_f64());
-                self.inner
-                    .metrics
-                    .tpot
-                    .with_label_values(&[endpoint])
-                    .observe(decode.as_secs_f64() / (value - 1.0).max(1.0));
+            if let Some(first) = first_token {
+                let decode = elapsed.saturating_sub(first);
+                if decode > Duration::from_millis(500) && value > 8.0 {
+                    self.inner
+                        .metrics
+                        .decode_tps
+                        .with_label_values(&[endpoint])
+                        .observe(value / decode.as_secs_f64());
+                    self.inner
+                        .metrics
+                        .tpot
+                        .with_label_values(&[endpoint])
+                        .observe(decode.as_secs_f64() / (value - 1.0).max(1.0));
+                }
             }
         }
         self.inner
@@ -3127,14 +3129,15 @@ impl Proxy {
         self.apply_park_fences(&fresh_decision);
         self.publish_park_state();
 
-        let wake_results = futures::future::join_all(wakes.into_iter().map(|upstream| async move {
-            (
-                upstream,
-                ParkAction::Wake,
-                self.actuate_park(upstream, ParkAction::Wake).await,
-            )
-        }))
-        .await;
+        let wake_results =
+            futures::future::join_all(wakes.into_iter().map(|upstream| async move {
+                (
+                    upstream,
+                    ParkAction::Wake,
+                    self.actuate_park(upstream, ParkAction::Wake).await,
+                )
+            }))
+            .await;
         self.apply_park_results(state, wake_results);
         let _ = self.refresh_idle_drain_after_actuation(state);
     }
@@ -9868,7 +9871,7 @@ mod tests {
 
     #[tokio::test]
     async fn long_session_anti_crowding_is_not_defeated_by_prefix_single_flight_on_concurrent_cold_launches()
-    {
+     {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let held_first = Arc::new(AtomicBool::new(false));
@@ -10220,8 +10223,7 @@ mod tests {
             "RJ_IDLE_DRAIN_IDLE_AFTER_SECONDS" | "RJ_IDLE_DRAIN_COOLDOWN_SECONDS" => {
                 Some("60".to_owned())
             }
-            "RJ_IDLE_DRAIN_GRACE_SECONDS" => Some("1".to_owned()),
-            "RJ_ENGINE_PARK_MAX_PARKED" => Some("1".to_owned()),
+            "RJ_IDLE_DRAIN_GRACE_SECONDS" | "RJ_ENGINE_PARK_MAX_PARKED" => Some("1".to_owned()),
             _ => None,
         })
         .unwrap();

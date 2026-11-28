@@ -285,7 +285,6 @@ impl PrefixSingleFlight {
                 && target_allowed(target)
         });
         let outcome = match (decision.candidate_state.first(), target_state) {
-            (_, None) => return (observation(mode, "unavailable"), None),
             (_, Some(_)) if target == leader => "already_home",
             (Some(winner), Some(target_state))
                 if target_state.load_units
@@ -298,7 +297,7 @@ impl PrefixSingleFlight {
                 }
             }
             (Some(_), Some(_)) => return (observation(mode, "load_blocked"), None),
-            (None, Some(_)) => return (observation(mode, "unavailable"), None),
+            (_, None) | (None, Some(_)) => return (observation(mode, "unavailable"), None),
         };
         flight.requests = flight.requests.saturating_add(1);
         drop(state);

@@ -285,8 +285,7 @@ impl State {
     }
 
     fn release_reservation(&mut self, id: u64) {
-        self.reservations
-            .retain(|reservation| reservation.id != id);
+        self.reservations.retain(|reservation| reservation.id != id);
     }
 }
 
@@ -505,6 +504,7 @@ impl LongSessions {
 
     /// Records a completed generation and returns index blocks that the
     /// capacity model now considers evicted.
+    #[allow(clippy::must_use_candidate)]
     pub fn served(
         &self,
         upstream: usize,
@@ -513,12 +513,20 @@ impl LongSessions {
         cached_tokens: Option<u64>,
         now: Instant,
     ) -> Vec<Evicted> {
-        self.finish_served(upstream, fingerprints, prompt_tokens, cached_tokens, now, None)
+        self.finish_served(
+            upstream,
+            fingerprints,
+            prompt_tokens,
+            cached_tokens,
+            now,
+            None,
+        )
     }
 
     /// Records a completed generation while atomically releasing its in-flight
     /// reservation under the same lock so concurrent placements see neither a
     /// brief gap nor double-counting.
+    #[allow(clippy::must_use_candidate)]
     pub fn finish_served(
         &self,
         upstream: usize,
