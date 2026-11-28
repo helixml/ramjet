@@ -3383,7 +3383,6 @@ impl Proxy {
         self.probe_with_admission(upstream, true).await;
     }
 
-    #[allow(clippy::too_many_lines)] // One probe round owns every admission signal.
     async fn probe_with_admission(&self, upstream: usize, fence_before_check: bool) {
         let started = Instant::now();
         let label = self.upstream_label(upstream);
@@ -3396,7 +3395,7 @@ impl Proxy {
                 .upstream_up
                 .with_label_values(&[&label])
                 .set(0.0);
-            self.inner.tokenizer.invalidate_admission(upstream);
+            self.inner.tokenizer.publish_admission(upstream, false);
         }
         let uri = Uri::from_static(self.inner.config.api_profile.health_path());
         let url = upstream_url(&self.inner.config.upstreams[upstream], &uri);
@@ -3424,70 +3423,13 @@ impl Proxy {
             Err(error) => (false, upstream_error_reason(&error), None),
         };
         if healthy
-            && let Some(models_body) = &models_body
-            && let Some(failure) = self.rank_probe(upstream, models_body).await
+            && let Some(body) = models_body
+            && let Some(failure) = self.validate_probe_response(upstream, &body).await
         {
             healthy = false;
             reason = failure;
         }
-        if let Some(models_body) = models_body {
-            if self.inner.config.api_profile == ApiProfile::Solomon {
-                self.mark_solomon_probe(upstream, &models_body);
-                self.inner
-                    .metrics
-                    .upstream_probe_time
-                    .with_label_values(&[&label])
-                    .set(started.elapsed().as_secs_f64());
-                return;
-            }
-            if let Some(expected) = self.inner.config.upstream_models.get(upstream) {
-                let advertised = match self.inner.config.upstream_api_profiles[upstream] {
-                    UpstreamApiProfile::OpenAi => advertised_model(&models_body, expected),
-                    UpstreamApiProfile::SystemOne => {
-                        advertised_systemone_model(&models_body, expected)
-                    }
-                };
-                if advertised.is_none() {
-                    healthy = false;
-                    reason = "model_mismatch";
-                }
-            }
-            if self.inner.config.upstream_admission_mode == UpstreamAdmissionMode::Compatibility {
-                let compatibility = self
-                    .inner
-                    .tokenizer
-                    .evaluate_upstream_admission(upstream)
-                    .await;
-                match compatibility {
-                    CompatibilityAdmission::Match => {
-                        self.inner.tokenizer.publish_admission(upstream, true);
-                    }
-                    CompatibilityAdmission::Mismatch => {
-                        healthy = false;
-                        reason = "compatibility_mismatch";
-                    }
-                    CompatibilityAdmission::NotConfigured | CompatibilityAdmission::Unavailable => {
-                        healthy = false;
-                        reason = "compatibility_unavailable";
-                    }
-                }
-                self.mark_probe(upstream, healthy, reason);
-                if !healthy {
-                    self.inner.tokenizer.invalidate_admission(upstream);
-                }
-                self.inner
-                    .tokenizer
-                    .attest_upstream(upstream, &models_body)
-                    .await;
-            } else {
-                self.inner
-                    .tokenizer
-                    .attest_upstream(upstream, &models_body)
-                    .await;
-                self.mark_probe(upstream, healthy, reason);
-            }
-        } else {
-            self.mark_probe(upstream, healthy, reason);
+        if self.mark_probe(upstream, healthy, reason) {
             self.inner.tokenizer.invalidate_attestation(upstream);
             if self.inner.config.upstream_admission_mode == UpstreamAdmissionMode::Compatibility {
                 self.inner.tokenizer.invalidate_admission(upstream);
@@ -3498,6 +3440,43 @@ impl Proxy {
             .upstream_probe_time
             .with_label_values(&[&label])
             .set(started.elapsed().as_secs_f64());
+    }
+
+    async fn validate_probe_response(&self, upstream: usize, body: &Bytes) -> Option<&'static str> {
+        let config = &self.inner.config;
+        if config.api_profile == ApiProfile::Solomon {
+            return (!solomon_health_contract_matches(body)).then_some("contract_mismatch");
+        }
+        if let Some(reason) = self.rank_probe(upstream, body).await {
+            return Some(reason);
+        }
+        if let Some(expected) = config.upstream_models.get(upstream) {
+            let advertised = match config.upstream_api_profiles[upstream] {
+                UpstreamApiProfile::OpenAi => advertised_model(body, expected),
+                UpstreamApiProfile::SystemOne => advertised_systemone_model(body, expected),
+            };
+            if advertised.is_none() {
+                return Some("model_mismatch");
+            }
+        }
+        if config.upstream_admission_mode == UpstreamAdmissionMode::Compatibility {
+            match self
+                .inner
+                .tokenizer
+                .evaluate_upstream_admission(upstream)
+                .await
+            {
+                CompatibilityAdmission::Match => {
+                    self.inner.tokenizer.publish_admission(upstream, true);
+                }
+                CompatibilityAdmission::Mismatch => return Some("compatibility_mismatch"),
+                CompatibilityAdmission::NotConfigured | CompatibilityAdmission::Unavailable => {
+                    return Some("compatibility_unavailable");
+                }
+            }
+        }
+        self.inner.tokenizer.attest_upstream(upstream, body).await;
+        None
     }
 
     /// One-token generation, pinned to this upstream's DP rank when it has
@@ -3570,17 +3549,8 @@ impl Proxy {
         }
     }
 
-    fn mark_solomon_probe(&self, upstream: usize, body: &[u8]) {
-        let healthy = solomon_health_contract_matches(body);
-        self.mark_probe(
-            upstream,
-            healthy,
-            if healthy { "" } else { "contract_mismatch" },
-        );
-        self.inner.tokenizer.invalidate_attestation(upstream);
-    }
-
-    fn mark_probe(&self, upstream: usize, healthy: bool, reason: &str) {
+    /// Returns true when this probe applied a failure to upstream health.
+    fn mark_probe(&self, upstream: usize, healthy: bool, reason: &str) -> bool {
         let suppressed = !healthy && self.probe_failure_is_starvation(upstream, reason);
         let effective_healthy = if suppressed {
             // The probe still failed and is still counted below; what it may not
@@ -3631,6 +3601,7 @@ impl Proxy {
                 ])
                 .inc();
         }
+        !healthy && !suppressed
     }
 
     /// Whether a failed probe says more about the probe than about the engine.
@@ -7154,6 +7125,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suppressed_rank_timeout_preserves_attestation_and_skips_version_probe() {
+        let rank_status = Arc::new(AtomicUsize::new(0));
+        let version_calls = Arc::new(AtomicUsize::new(0));
+        let engine = AxumRouter::new().fallback(any({
+            let rank_status = Arc::clone(&rank_status);
+            let version_calls = Arc::clone(&version_calls);
+            move |request: Request<Body>| {
+                let rank_status = Arc::clone(&rank_status);
+                let version_calls = Arc::clone(&version_calls);
+                async move {
+                    match request.uri().path() {
+                        "/v1/models" => Response::new(Body::from(
+                            r#"{"data":[{"id":"model","root":"root","max_model_len":4096}]}"#,
+                        )),
+                        "/version" => {
+                            version_calls.fetch_add(1, Ordering::Relaxed);
+                            Response::new(Body::from(r#"{"version":"v1"}"#))
+                        }
+                        "/v1/chat/completions" => match rank_status.load(Ordering::Relaxed) {
+                            0 => Response::new(Body::empty()),
+                            1 => std::future::pending().await,
+                            _ => Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Body::empty())
+                                .unwrap(),
+                        },
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }));
+        let (url, task) = start_upstream(engine).await;
+        let config = Config::from_lookup(|key| match key {
+            "RJ_UPSTREAM" => Some(url.to_string()),
+            "RJ_UPSTREAM_RANK_PROBE" => Some("all".to_owned()),
+            "RJ_UPSTREAM_RANK_PROBE_TIMEOUT_MS" => Some("300".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let proxy = proxy_for_config_with_manifest(config, test_compatibility_manifest());
+        let attested = proxy
+            .inner
+            .metrics
+            .compat_attested
+            .with_label_values(&[&proxy.upstream_label(0)]);
+        proxy.probe(0).await;
+        assert!((attested.get() - 1.0).abs() < f64::EPSILON);
+        proxy.note_upstream_serving_success(0);
+        rank_status.store(1, Ordering::Relaxed);
+        proxy.probe(0).await;
+        assert!((attested.get() - 1.0).abs() < f64::EPSILON);
+        rank_status.store(2, Ordering::Relaxed);
+        proxy.probe(0).await;
+        assert!(attested.get().abs() < f64::EPSILON);
+        assert_eq!(version_calls.load(Ordering::Relaxed), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn generation_probe_all_fences_a_replica_that_cannot_generate() {
         let probes = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let recorded = Arc::clone(&probes);
@@ -7555,18 +7585,37 @@ mod tests {
     async fn solomon_profile_probes_health_instead_of_openai_models() {
         let health_calls = Arc::new(AtomicUsize::new(0));
         let model_calls = Arc::new(AtomicUsize::new(0));
-        let (url, task) = start_upstream(solomon_upstream(
-            "state-a",
-            Arc::new(AtomicBool::new(false)),
-            Arc::clone(&health_calls),
-            Arc::clone(&model_calls),
-            Arc::new(AtomicUsize::new(0)),
-        ))
+        let generation_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&generation_calls);
+        let (url, task) = start_upstream(
+            solomon_upstream(
+                "state-a",
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&health_calls),
+                Arc::clone(&model_calls),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .route(
+                "/v1/chat/completions",
+                any(move || async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::OK
+                }),
+            ),
+        )
         .await;
-        let proxy = solomon_proxy(&[url]);
+        let config = Config::from_lookup(|key| match key {
+            "RJ_UPSTREAM" => Some(url.to_string()),
+            "RJ_API_PROFILE" => Some("solomon".to_owned()),
+            "RJ_UPSTREAM_RANK_PROBE" => Some("all".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let proxy = proxy_for_config(config, Arc::from([]));
         proxy.publish_upstream_health(0, false);
         proxy.probe(0).await;
 
+        assert_eq!(generation_calls.load(Ordering::Relaxed), 0);
         assert_eq!(health_calls.load(Ordering::Relaxed), 1);
         assert_eq!(model_calls.load(Ordering::Relaxed), 0);
         assert!(proxy.router().state(0).unwrap().3);
@@ -8884,7 +8933,7 @@ mod tests {
         let label = proxy.upstream_label(0);
         proxy.record_upstream_request(0, StatusCode::OK);
 
-        proxy.mark_probe(0, false, "timeout");
+        assert!(!proxy.mark_probe(0, false, "timeout"));
         assert!(
             proxy.router().state(0).unwrap().3,
             "a probe timeout alone must not fence a replica that just served"

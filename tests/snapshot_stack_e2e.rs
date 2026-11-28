@@ -470,7 +470,7 @@ async fn wait_for_published(
 ) -> SessionEpoch {
     wait_until(|| {
         publication
-            .lock()
+            .read()
             .published_epoch()
             .filter(|epoch| Some(*epoch) != different_from)
     })
@@ -479,7 +479,7 @@ async fn wait_for_published(
 
 async fn wait_for_unpublished(publication: &SharedSnapshotPublication) {
     wait_until(|| {
-        if publication.lock().published_index().is_none() {
+        if publication.read().published_index().is_none() {
             Some(())
         } else {
             None
@@ -494,7 +494,7 @@ async fn wait_for_sessions(source: &CapturedSource, expected: usize) {
 
 async fn wait_for_match(publication: &SharedSnapshotPublication, tokens: &[u32], expected: usize) {
     wait_until(|| {
-        publication.lock().published_index().and_then(|index| {
+        publication.read().published_index().and_then(|index| {
             index
                 .find_longest(tokens)
                 .ok()
@@ -519,7 +519,7 @@ async fn wait_until<T>(mut check: impl FnMut() -> Option<T>) -> T {
 }
 
 fn assert_index_match(publication: &SharedSnapshotPublication, tokens: &[u32], expected: usize) {
-    let publication = publication.lock();
+    let publication = publication.read();
     let index: &DigestKvIndex = publication.published_index().unwrap();
     assert_eq!(index.find_longest(tokens).unwrap().token_ids, expected);
 }

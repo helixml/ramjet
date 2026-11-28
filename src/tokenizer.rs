@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -119,12 +119,16 @@ struct RuntimeAttestation {
     serving_runtime: Option<Arc<ServingRuntimeManifest>>,
     remote: RemoteTokenizer,
     identity_remote: RemoteTokenizer,
-    ready: Arc<Vec<AtomicBool>>,
-    required: Arc<RwLock<Vec<bool>>>,
+    status: Arc<RwLock<AttestationStatus>>,
     admission_ready: Arc<Vec<AtomicBool>>,
-    engine_core_incarnation_commitments: Arc<Vec<RwLock<Option<[u8; 32]>>>>,
-    revision: Arc<AtomicU64>,
     metrics: Arc<Metrics>,
+}
+
+struct AttestationStatus {
+    ready: Vec<bool>,
+    required: Vec<bool>,
+    engine_core_incarnations: Vec<Option<[u8; 32]>>,
+    revision: u64,
 }
 
 struct RenderRequest {
@@ -720,6 +724,7 @@ impl TokenizerObserver {
     pub(crate) fn invalidate_admission(&self, upstream: usize) {
         if let Some(attestation) = &self.attestation {
             attestation.publish_admission(upstream, false);
+            attestation.clear_engine_core_incarnation_commitment(upstream);
         }
     }
 
@@ -742,13 +747,17 @@ impl TokenizerObserver {
         &self,
         upstream: usize,
     ) -> Option<[u8; 32]> {
+        if self.compatibility_attested(upstream) != Some(true) {
+            return None;
+        }
         self.attestation
             .as_ref()?
-            .engine_core_incarnation_commitments
-            .get(upstream)?
+            .status
             .read()
-            .as_ref()
+            .engine_core_incarnations
+            .get(upstream)
             .copied()
+            .flatten()
     }
 
     /// Enqueues a post-request shadow observation without waiting for capacity.
@@ -920,68 +929,59 @@ impl RuntimeAttestation {
         metrics: Arc<Metrics>,
     ) -> Self {
         let upstream_count = remote.upstreams.len();
-        let ready = (0..remote.upstreams.len())
-            .map(|_| AtomicBool::new(false))
-            .collect();
         let admission_ready = (0..remote.upstreams.len())
             .map(|_| AtomicBool::new(false))
             .collect();
-        let engine_core_incarnation_commitments = (0..remote.upstreams.len())
-            .map(|_| RwLock::new(None))
-            .collect();
+        for url in &remote.upstreams {
+            metrics
+                .compat_attested
+                .with_label_values(&[url.as_str().trim_end_matches('/')])
+                .set(0.0);
+        }
         Self {
             manifest,
             serving_runtime,
             remote,
             identity_remote,
-            ready: Arc::new(ready),
-            required: Arc::new(RwLock::new(vec![true; upstream_count])),
+            status: Arc::new(RwLock::new(AttestationStatus {
+                ready: vec![false; upstream_count],
+                required: vec![true; upstream_count],
+                engine_core_incarnations: vec![None; upstream_count],
+                revision: 0,
+            })),
             admission_ready: Arc::new(admission_ready),
-            engine_core_incarnation_commitments: Arc::new(engine_core_incarnation_commitments),
-            revision: Arc::new(AtomicU64::new(0)),
             metrics,
         }
     }
 
-    fn all_ready(&self) -> bool {
-        let required = self.required.read();
-        let mut any_required = false;
-        for (ready, required) in self.ready.iter().zip(required.iter().copied()) {
-            if required {
-                any_required = true;
-                if !ready.load(Ordering::Acquire) {
-                    return false;
-                }
-            }
-        }
-        any_required
-    }
-
     fn set_required(&self, required: &[bool]) {
-        assert_eq!(required.len(), self.ready.len());
-        let mut current = self.required.write();
-        if current.as_slice() == required {
-            return;
+        let mut status = self.status.write();
+        if status.required != required {
+            status.required.clone_from_slice(required);
+            status.revision = status.revision.wrapping_add(1);
         }
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        current.clone_from_slice(required);
     }
 
     fn marker(&self) -> Option<u64> {
-        let before = self.revision.load(Ordering::Acquire);
-        if !self.all_ready() {
-            return None;
+        let status = self.status.read();
+        let mut any_required = false;
+        for (&required, &ready) in status.required.iter().zip(&status.ready) {
+            if required {
+                any_required = true;
+                if !ready {
+                    return None;
+                }
+            }
         }
-        let after = self.revision.load(Ordering::Acquire);
-        (before == after).then_some(after)
+        any_required.then_some(status.revision)
     }
 
     fn still_ready(&self, revision: u64) -> bool {
-        self.revision.load(Ordering::Acquire) == revision && self.all_ready()
+        self.marker() == Some(revision)
     }
 
     async fn check(&self, upstream: usize, models_body: &[u8]) -> bool {
-        if !self.begin_check(upstream) {
+        if self.remote.upstreams.get(upstream).is_none() {
             return false;
         }
         let outcome = match self.remote.version(upstream).await {
@@ -1018,9 +1018,14 @@ impl RuntimeAttestation {
             .serving_identity_evidence(serving_runtime, &body);
         let ready = outcome == ServingIdentityOutcome::Match;
         if let Some(commitment) = commitment {
-            if let Some(slot) = self.engine_core_incarnation_commitments.get(upstream) {
-                *slot.write() = Some(commitment);
+            let mut status = self.status.write();
+            if status.engine_core_incarnations[upstream]
+                .is_some_and(|previous| previous != commitment)
+                && status.required[upstream]
+            {
+                status.revision = status.revision.wrapping_add(1);
             }
+            status.engine_core_incarnations[upstream] = Some(commitment);
         } else {
             self.clear_engine_core_incarnation_commitment(upstream);
         }
@@ -1033,46 +1038,26 @@ impl RuntimeAttestation {
     }
 
     fn invalidate(&self, upstream: usize, outcome: &str) {
-        let required = self.required.read();
-        if required.get(upstream).copied().unwrap_or(false) {
-            self.revision.fetch_add(1, Ordering::AcqRel);
-        }
         self.set(upstream, false, outcome);
     }
 
-    fn begin_check(&self, upstream: usize) -> bool {
-        let Some(state) = self.ready.get(upstream) else {
-            return false;
-        };
-        let required = self.required.read();
-        if required.get(upstream).copied().unwrap_or(false) {
-            self.revision.fetch_add(1, Ordering::AcqRel);
-        }
-        state.store(false, Ordering::Release);
-        drop(required);
-        let Some(url) = self.remote.upstreams.get(upstream) else {
-            return false;
-        };
-        self.metrics
-            .compat_attested
-            .with_label_values(&[url.as_str().trim_end_matches('/')])
-            .set(0.0);
-        true
-    }
-
     fn set(&self, upstream: usize, ready: bool, outcome: &str) {
-        let Some(state) = self.ready.get(upstream) else {
-            return;
-        };
-        state.store(ready, Ordering::Release);
         let Some(url) = self.remote.upstreams.get(upstream) else {
             return;
         };
         let label = url.as_str().trim_end_matches('/');
-        self.metrics
-            .compat_attested
-            .with_label_values(&[label])
-            .set(if ready { 1.0 } else { 0.0 });
+        let mut status = self.status.write();
+        if status.ready[upstream] != ready {
+            status.ready[upstream] = ready;
+            if status.required[upstream] {
+                status.revision = status.revision.wrapping_add(1);
+            }
+            self.metrics
+                .compat_attested
+                .with_label_values(&[label])
+                .set(if ready { 1.0 } else { 0.0 });
+        }
+        drop(status);
         self.metrics
             .compat_attestation_checks
             .with_label_values(&[label, outcome])
@@ -1084,9 +1069,6 @@ impl RuntimeAttestation {
             return;
         };
         state.store(ready, Ordering::Release);
-        if !ready {
-            self.clear_engine_core_incarnation_commitment(upstream);
-        }
         let Some(url) = self.identity_remote.upstreams.get(upstream) else {
             return;
         };
@@ -1098,8 +1080,13 @@ impl RuntimeAttestation {
     }
 
     fn clear_engine_core_incarnation_commitment(&self, upstream: usize) {
-        if let Some(slot) = self.engine_core_incarnation_commitments.get(upstream) {
-            *slot.write() = None;
+        if let Some(slot) = self
+            .status
+            .write()
+            .engine_core_incarnations
+            .get_mut(upstream)
+        {
+            *slot = None;
         }
     }
 
@@ -1722,16 +1709,13 @@ mod tests {
             remote,
             Arc::clone(&metrics),
         );
-        assert!(
-            attestation
-                .check(
-                    0,
-                    br#"{"data":[{"id":"model","root":"root","max_model_len":4096}]}"#,
-                )
-                .await
-        );
-        assert!(attestation.all_ready());
+        let models = br#"{"data":[{"id":"model","root":"root","max_model_len":4096}]}"#;
+        assert!(attestation.check(0, models).await);
         let revision = attestation.marker().unwrap();
+        let mut recheck = Box::pin(attestation.check(0, models));
+        assert!(futures_util::poll!(&mut recheck).is_pending());
+        assert!(attestation.still_ready(revision));
+        assert!(recheck.await);
         assert!(attestation.still_ready(revision));
         assert!(
             (metrics
@@ -1752,10 +1736,12 @@ mod tests {
                 )
                 .await
         );
-        assert!(!attestation.all_ready());
+        assert!(attestation.marker().is_none());
         attestation.invalidate(0, "test");
         assert!(!attestation.still_ready(revision));
         assert!(attestation.marker().is_none());
+        assert!(attestation.check(0, models).await);
+        assert!(!attestation.still_ready(revision));
         server.abort();
     }
 

@@ -99,7 +99,7 @@ impl ExactRouteInventory {
                 }
             }
             Self::Snapshot(publication) => {
-                let publication = publication.lock();
+                let publication = publication.read();
                 let Some(index) = publication.published_index() else {
                     return ExactInventoryStatus::default();
                 };
@@ -125,7 +125,7 @@ impl ExactRouteInventory {
                 })
             }
             Self::Snapshot(publication) => publication
-                .lock()
+                .read()
                 .published_marker()
                 .map(ExactInventoryMarker::Snapshot),
         }
@@ -156,7 +156,7 @@ impl ExactRouteInventory {
                 })
             }
             Self::Snapshot(publication) => {
-                let publication = publication.lock();
+                let publication = publication.read();
                 let marker = publication
                     .published_marker()
                     .ok_or(ExactInventoryLookupError::Untrusted)?;
@@ -184,7 +184,7 @@ impl ExactRouteInventory {
 mod tests {
     use std::sync::Arc;
 
-    use parking_lot::{Mutex, RwLock};
+    use parking_lot::RwLock;
 
     use super::*;
     use crate::{
@@ -197,7 +197,7 @@ mod tests {
         let direct = ExactRouteInventory::direct(Arc::new(RwLock::new(
             FencedExactKvInventory::new(8, ExactIndexLimits::default()),
         )));
-        let snapshot = ExactRouteInventory::snapshot(Arc::new(Mutex::new(
+        let snapshot = ExactRouteInventory::snapshot(Arc::new(RwLock::new(
             SnapshotBootstrapActor::new(SnapshotActorLimits::default()).unwrap(),
         )));
 
@@ -213,11 +213,34 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_queries_share_the_publication_read_lock() {
+        let publication = Arc::new(RwLock::new(
+            SnapshotBootstrapActor::new(SnapshotActorLimits::default()).unwrap(),
+        ));
+        let snapshot = ExactRouteInventory::snapshot(Arc::clone(&publication));
+        let reader = publication.read();
+        let (done, result) = std::sync::mpsc::channel();
+        let query = std::thread::spawn(move || {
+            assert_eq!(snapshot.marker(), None);
+            assert!(!snapshot.status().trusted);
+            assert_eq!(
+                snapshot.lookup(&[1]),
+                Err(ExactInventoryLookupError::Untrusted)
+            );
+            done.send(()).unwrap();
+        });
+        let completed = result.recv_timeout(std::time::Duration::from_secs(2));
+        drop(reader);
+        query.join().unwrap();
+        completed.expect("queries should complete alongside an existing reader");
+    }
+
+    #[test]
     fn snapshot_capability_is_observation_only() {
         let direct = ExactRouteInventory::direct(Arc::new(RwLock::new(
             FencedExactKvInventory::new(8, ExactIndexLimits::default()),
         )));
-        let snapshot = ExactRouteInventory::snapshot(Arc::new(Mutex::new(
+        let snapshot = ExactRouteInventory::snapshot(Arc::new(RwLock::new(
             SnapshotBootstrapActor::new(SnapshotActorLimits::default()).unwrap(),
         )));
 
