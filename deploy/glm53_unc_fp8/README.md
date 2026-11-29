@@ -1,5 +1,10 @@
 # Uncensored GLM-5.3-Flash TP4 replica (node06 GPUs 0-3)
 
+**Stopped since 2026-11-28.** GPUs 0-3 serve stock replicas
+`glm53sm120-d`/`-e`, and Ramjet answers `glm-5.3-flash-uncensored` from the
+stock pool via `RJ_MODEL_ALIASES`. The container is kept, not removed; see
+`deploy/qwen38_glm53_kev/README.md` for switching back.
+
 `glm53-unc-fp8` serves `glm-5.3-flash-uncensored` behind the `qwen38_glm53_kev`
 Ramjet, beside the stock TP2 replicas from `deploy/glm53_flash_sm120`. It is the
 only replica of this model, so a restart takes the model offline for the whole

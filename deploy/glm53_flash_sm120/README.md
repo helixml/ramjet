@@ -6,9 +6,13 @@ Ramjet service. Qwen A continues serving on GPUs 0-3, GLM B owns GPUs 4-5 at
 `127.0.0.1:8062`, and GLM C owns GPUs 6-7 at `127.0.0.1:8063`. Start or recreate
 only the explicitly named service being managed.
 
-**D and E stopped on 2026-10-29.** GPUs 0-3 went back to the uncensored
-TP4 replica (`glm53-unc-fp8`), so only B and C serve from this file. Do not
-start D or E while `glm53-unc-fp8` owns GPUs 0-3.
+**All four replicas serve since 2026-11-28.** B, C, D and E cover all eight
+GPUs; `glm53-unc-fp8` is stopped and `glm-5.3-flash-uncensored` is a Ramjet
+alias of this pool. D and E now restart `unless-stopped` like B and C. Do not
+start `glm53-unc-fp8` while D or E own GPUs 0-3.
+
+From 2026-10-29 to 2026-11-28 D and E were stopped and GPUs 0-3 ran the
+uncensored TP4 replica.
 
 **Four replicas from 2026-10-26.** GLM D owns GPUs 0-1 at `127.0.0.1:8065`
 and GLM E owns GPUs 2-3 at `127.0.0.1:8066`, NUMA-local on CPUs
@@ -187,15 +191,28 @@ other session's prefix while the 500k-token KV pool was far from full.
 - `--mamba-max-states-per-path=2` keeps each path's tail and the state before
   it, plus every fork (for example a shared system prompt). Agent loops resume
   from the tail, so this costs them nothing and doubles session capacity.
-- `--enable-hierarchical-cache --hicache-size=4` adds a write-through host tier
-  per TP rank: 308,288 KV tokens (1.95GB) and 1.57GB of states. It pins about
-  8GB of host memory per engine.
-- `--enable-int8-mamba-checkpoint` is rejected: this build wires it only into
-  the older `MambaRadixCache`, it is incompatible with HiCache, and its pool is
-  carved from headroom that does not exist here.
+- `--enable-hierarchical-cache --hicache-size=4` was originally added for the
+  two-replica topology (~16-18 GB host Shmem). On the four-replica topology on
+  125 GiB node06 it pinned ~38.9 GiB of host Shmem across 8 TP ranks,
+  exhausting 100% of swap (8/8 GiB) and swapping out active scheduler processes
+  (`rank_timeout` probe failures) while contributing only 0.6-1.4% of live
+  cached tokens over 10 days. It was removed on 2026-11-28; four replicas
+  already provide 112 GPU mamba slots and 2M GPU KV tokens directly, and
+  `--mamba-max-states-per-path=2` remains active.
+- `--enable-int8-mamba-checkpoint` remains rejected: this build wires it only
+  into the older `MambaRadixCache` and carves from headroom that does not exist
+  here.
 - The KV token pool stays at 500,000: running requests alone reached 0.99 of it.
+- All eight GPUs run under a persistent 350 W power cap
+  (`node06-gpu-power-limit.service`, no SM clock cap, rollback `systemctl
+  disable --now node06-gpu-power-limit.service`). Under 500-600 W caps,
+  sustained prefill and 8-GPU live traffic pushed GPUs to 86-88 °C
+  (`sw_thermal_slowdown`, −18% live decode); at 350 W peak sustained temp stays
+  76-79 °C with 408 tok/s c4 decode and 7,741 tok/s sustained 64k prefill
+  (+7.4% over thermally throttled 400 W).
 
-Measured on an isolated C (`bench/prefix_eviction_probe.py`, 20k-token sessions):
+Measured on an isolated C (`bench/prefix_eviction_probe.py`, 20k-token sessions,
+historical two-replica probe):
 
 | probe | before | cap 4 | cap 2 + HiCache |
 |---|---|---|---|
@@ -204,9 +221,8 @@ Measured on an isolated C (`bench/prefix_eviction_probe.py`, 20k-token sessions)
 | 14 sessions, cyclic recall | - | - | 11/14 from host, 0.43s; 14/14 recalled exactly |
 
 c4 decode throughput was unchanged (300 GSM8K questions: 87.2s cap 4, 88.5s
-with HiCache). The shared load balancer additionally confines prompts above
-600,000 request bytes to C (`RJ_ROUTE_LONG_PROMPT_*`), so B's cache never sees
-them.
+with HiCache). The shared load balancer additionally places conversations over
+100k tokens via `RJ_ROUTE_LONG_SESSION_*` (`src/long_session.rs`).
 
 Roll one replica at a time with `node06-engine-rollout.sh` beneath the thermal
 guard while the peer serves. For a candidate, pass a full experiment copy of

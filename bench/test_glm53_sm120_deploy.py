@@ -118,7 +118,8 @@ class Glm53Sm120DeployTests(unittest.TestCase):
         ):
             self.assertIn(required, readme)
         self.assertIn("${GLM53_MAMBA_MAX_STATES_PER_PATH:-2}", compose)
-        self.assertIn("--enable-hierarchical-cache", compose)
+        self.assertNotIn("--enable-hierarchical-cache", compose)
+        self.assertNotIn("--hicache-size", compose)
 
 
 if __name__ == "__main__":

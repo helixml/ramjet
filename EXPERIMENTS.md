@@ -1,5 +1,122 @@
 # node06 experiment journal
 
+## 2026-11-29 — Four-replica GLM-5.3-Flash TP2: 350 W GPU power cap (eliminates thermal throttling) and HiCache removal (−35.5 GiB Shmem, 0 B swap)
+
+**Trigger.** Roofline audit against `sybil-solutions/inference-optimisation-skill`
+found two live bottlenecks on the four-replica `glm53sm120-{b,c,d,e}` stack
+(`8× RTX PRO 6000 Blackwell Server Edition`, `125 GiB` host RAM, `8 GiB` swap):
+1. **GPU thermal throttling under 600 W cap:** Under full 8-GPU load
+   (~380–440 W/GPU), GPUs 0, 1, 4, 5 hit 84–86 °C (`sw_thermal_slowdown`),
+   dropping SM clocks from 2,430 MHz to 1,815–2,167 MHz (−18% live decode on
+   `b` vs identical unthrottled `c`).
+2. **Host RAM & 100% swap exhaustion from HiCache:** `--enable-hierarchical-cache
+   --hicache-size=4` across 4 replicas (8 TP ranks) pinned `38.9 GiB` of host
+   `Shmem`, leaving `12 GiB` `MemAvailable` and `48 KiB` free swap (`8.0/8.0 GiB`
+   used). Over `5.4 GiB` of `b`/`c` `sglang::scheduler` memory was swapped out,
+   correlating with `rank_timeout` probe failures (`39` on `b`, `19` on `c`),
+   while 10-day SGLang metrics showed host HiCache contributed only `0.6–1.4%`
+   of cached prompt hits (dropping 222.9M unbacked eviction tokens).
+
+**Shape.** `ormandj/GLM-5.3-Flash-W4A16-NVFP4-K32-Experts-FP8-WO` @ `ee0989a9`,
+SGLang v0.4.3 derived image `sha256:faec1edf…`, isolated `glm53sm120-d` on GPUs
+0–1 (`127.0.0.1:8065`, isolated network `kexp-iso`, Ramjet serving `b/c/e`
+undisturbed). Guarded `bench/glm53_kexp/kbench.py` (deterministic coding
+prompts, temperature 0, `ignore_eos`, 512 output tokens, cold salted prefills)
+under `node06_gpu_guard.py`. Raw artifacts:
+`/home/luke/inference/glm53_flash_sm120/.experiments/20261128T2015Z-opt-loop/`.
+
+### 1. GPU Power-Limit ABBA Sweep & Sustained Thermal Check (isolated `d`, HiCache off)
+
+Burst ABBA (`power-sweep-v3`, guard `420a2044…` passed, plus 450/500 W bracket
+`57aa6f01…` passed) and sustained 5× 64k prefill (`683838de…`, `a4495821…`):
+
+| arm | c1 per-req / agg tok/s (ms/iter) | c4 per-req / agg tok/s (ms/iter) | burst 8k / 32k / 64k prefill tok/s | sustained 5× 64k prefill tok/s | peak GPU temp (G0 / G1) |
+|---|---:|---:|---:|---:|---:|
+| `600 W` (A/B mean) | 194.4 / 191.9 (14.90) | 105.4 / 396.4 (7.14) | 8,742 / 8,530 / 8,361 | — (hits throttle) | 86 / 87 °C (`sw_thermal_slowdown`) |
+| `500 W` | 181.5 / 182.3 (14.88) | 103.8 / 401.3 (6.99) | 8,231 / 7,677 / 7,819 | — (already throttled) | 87 / 88 °C |
+| `450 W` | 189.6 / 190.2 (15.18) | 105.7 / 394.4 (7.20) | 8,533 / 8,380 / 8,384 | — | 85 / 85 °C |
+| `400 W` | 188.3 / 192.7 (14.95) | 103.7 / 399.7 (6.94) | 8,062 / 7,778 / 7,811 | 7,205 (throttled) | 87 / 88 °C |
+| **`350 W` (promoted)** | **196.2 / 187.5 (14.78)** | **104.4–109.2 / 384.7–408.2 (7.10–7.34)** | **7,689 / 7,506 / 7,613** | **7,741 (+7.4% vs 400 W)** | **76 / 79 °C (0 throttle)** |
+| `300 W` | 189.2 / 185.2 (15.21) | 103.1 / 383.8 (7.36) | 7,141 / 7,055 / 7,108 | — | < 75 °C |
+
+- At `350 W` (no SM clock cap), c1/c4 decode hits **98–100% of 600 W** (`408.2 t/s`
+  sustained c4 = 100% of our 407 t/s DRAM roofline at k=3, a=2.85) and **beats
+  sustained 400 W on 5× 64k prefill by +7.4%** because GPUs stay at `76–79 °C`
+  instead of hitting the `85–88 °C` thermal slowdown wall.
+- Inspection of SGLang scheduler logs on `d` showed adaptive MTP (`glm53-adaptive.json`,
+  `[3, 5]`) already selects `k=3` on **98% of c4 batches** (`100/102`) while
+  retaining `k=5` upside on 16% of c1 batches (`19/122`), so fixed `3/1/4` has
+  minimal additional headroom and was not needed.
+- Idle HiCache-on probe on `e` (600 W, cool) matched `d` (HiCache-off, 600 W)
+  on single-replica throughput (`193.1 t/s` c1, `8,771 t/s` 8k prefill),
+  confirming HiCache removal is throughput-neutral while reclaiming ~35.5 GiB
+  host RAM and eliminating swap exhaustion.
+
+### 2. Correctness Gate & Fleet Promotion
+
+- **Correctness** (`bench/agentbench.py`, deterministic, direct `glm53sm120-d`,
+  HiCache off, 350 W): `v1` **5/5 (100%)**, `v2_sessions` **7/7 (100%)**.
+- **GPU power cap persisted:** `/etc/systemd/system/node06-gpu-power-limit.service`
+  (`nvidia-smi -pl 350`, enabled + active; old disabled `node06-gpu-throttle.service`
+  with 1500 MHz SM clock cap remains disabled).
+- **Canonical Compose updated** (`deploy/glm53_flash_sm120/docker-compose.yaml`
+  SHA-256 `a1d835d7…`, `validate-compose.py` `d523106a…`, backup
+  `docker-compose.yaml.bak-20261128T2104Z-pre-nohicache`): removed
+  `--enable-hierarchical-cache` and `--hicache-size=4`, retained
+  `--mamba-max-states-per-path=2` and `max_total_num_tokens=499968`.
+- **Zero-downtime rolling upgrade** (`d → b → c → e` under
+  `/run/lock/ramjet-node06-deployment.lock` and `node06_gpu_guard.py`; guard
+  runs `9607a6cf…`, `ad4bbcbc…`, `06d6e045…`, `18423735…`; `kexp-iso` removed):
+  every replica returned `max_total_num_tokens=499968`, `available_gpu_mem=2.25 GB`,
+  `0` restarts, `4/4` healthy in Ramjet.
+- **Host memory after rollout + `swapoff -a && swapon -a`:** `Shmem`
+  `38.9 → 3.4 GiB` (−35.5 GiB), `MemAvailable` `12 → 42.9 GiB` (+30.9 GiB),
+  `SwapUsed` `8.0 GiB → 0 B` (all 8 `sglang::scheduler` ranks at `Swap: 0 kB`).
+- **Live soak (6.5 h, `2026-11-28T22:15Z – 2026-11-29T04:50Z`, Ramjet route
+  journal):** `758` requests, `83.4M` prompt tokens, `0` 5xx errors, **97.2%**
+  live cache hit rate with HiCache off (`c`: 97.5%, `d`: 94.7%, `e`: 98.3%),
+  live streaming decode p50 **`211.4 tok/s`** (`b`: 193.5, `c`: 209.1,
+  `d`: 217.4, `e`: 218.9; p90 `294–308 tok/s`), `ttft_p50 = 1,207 ms`.
+
+**Not done / limits.** `v2_deep_context` was not re-run (image/weights/KV pool
+unchanged); fixed MTP `3/1/4` was not separately restarted after log analysis
+showed adaptive MTP already runs `k=3` on 98% of c4 batches; W4A8 MoE prefill
+remains the only large untapped lever (+40–50% cold prefill, requires new SM120
+kernel). Note: `roll-glm53sm120-e` passed readiness (975 s) and direct smoke
+(max GPU 77 °C) before the guard exited 76 (`orphaned_process_tree` from Docker
+Compose shim reaping).
+
+**Rollback.** Power cap: `systemctl disable --now node06-gpu-power-limit.service`
+(restores 600 W). HiCache: restore
+`docker-compose.yaml.bak-20261128T2104Z-pre-nohicache` and roll `d/b/c/e` one at
+a time under `/run/lock/ramjet-node06-deployment.lock`.
+
+## 2026-11-28 — node06 back to four stock GLM-5.3-Flash TP2 replicas; uncensored name aliased
+
+Deployment change, not a measurement. GPUs 0-3 moved from the uncensored TP4
+replica (`glm53-unc-fp8`) back to stock replicas `glm53sm120-d`/`-e`, so all
+eight GPUs serve stock `glm-5.3-flash` (b/c on 4-7, d/e on 0-3). The
+uncensored model is not needed for now; `RJ_MODEL_ALIASES=glm-5.3-flash-uncensored=glm-5.3-flash`
+keeps that name working against the stock pool, and `/v1/models` lists both.
+
+Sequence, under the deployment lock: LB recreated from the new canonical
+`deploy/qwen38_glm53_kev/docker-compose.yaml` (same image
+`rust-4864322@sha256:46fba0d0…`; rendered diff was only the upstream lists,
+alias, long-prompt lane cardinality and machine-view GPU groups), then
+`docker stop glm53-unc-fp8` (0 in flight), `docker update --restart
+unless-stopped` on d/e, `docker start` d/e. Uncensored-name requests were
+served by b/c from the LB swap onward. d/e had the same image, argv and env as
+b; their weights loaded in ~1.5 min from a warm page cache and both reached
+`ramjet_upstream_up=1` 884s after start (warmup/graph capture dominates).
+Checks: 8/8 alias requests 200 through the LB, spread across upstreams; direct
+requests to d (:8065) and e (:8066) completed. On-box backup:
+`docker-compose.yaml.bak-20261128T192104Z-pre-4x-stock`.
+
+Not recorded: no throughput, latency or cache-hit cell was run for this
+change; the 2026-10-26 entry below has the last four-replica measurements.
+Rollback: restore the backup compose and recreate the LB, stop d/e, start
+`glm53-unc-fp8` (~22 min cold start).
+
 ## 2026-11-22 — Uncensored GLM-5.3-Flash TP4: NCCL P2P all-reduce, prefill +60%
 
 **Trigger.** The `inference-optimisation` skill

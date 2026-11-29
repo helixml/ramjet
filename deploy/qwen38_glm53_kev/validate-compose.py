@@ -88,18 +88,17 @@ def validate(document: dict) -> None:
     environment = lb.get("environment", {})
     expected = {
         "RJ_UPSTREAM": "http://glm53sm120-b:8000,http://glm53sm120-c:8000,"
-        "http://glm53-unc-fp8:8000",
-        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,glm-5.3-flash,glm-5.3-flash-uncensored",
-        "RJ_UPSTREAM_APIS": "openai,openai,openai",
+        "http://glm53sm120-d:8000,http://glm53sm120-e:8000",
+        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,glm-5.3-flash,glm-5.3-flash,glm-5.3-flash",
+        "RJ_UPSTREAM_APIS": "openai,openai,openai,openai",
+        "RJ_MODEL_ALIASES": "glm-5.3-flash-uncensored=glm-5.3-flash",
         "RJ_ROUTE_AFFINITY_BASIS": "relative",
         "RJ_UPSTREAM_RANK_PROBE": "all",
-        "RJ_MACHINEVIEW_UPSTREAM_GPUS": "4,5;6,7;0,1,2,3",
+        "RJ_MACHINEVIEW_UPSTREAM_GPUS": "4,5;6,7;0,1;2,3",
     }
     for key, value in expected.items():
         if environment.get(key) != value:
             fail(f"{key} must be {value!r}")
-    if "RJ_MODEL_ALIASES" in environment:
-        fail("RJ_MODEL_ALIASES must be unset (the qwen3.8-flash-next alias was removed 2026-11-10)")
     validate_long_prompt_lane(environment)
     validate_long_session(environment)
     for key in (
@@ -147,7 +146,6 @@ def validate(document: dict) -> None:
     if len(devices) != 1 or sorted(devices[0].get("capabilities", [])) != ["utility"]:
         fail("Ramjet GPU access must be exactly the nvidia utility capability")
     if set(lb.get("networks", {})) != {
-        "qwen-engine",
         "glm-engine",
         "kev-engine",
     }:
