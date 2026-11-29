@@ -69,8 +69,6 @@ required = {
     "--tool-call-parser=glm47",
     "--reasoning-parser=glm45",
     "--mamba-max-states-per-path=2",
-    "--enable-hierarchical-cache",
-    "--hicache-size=4",
 }
 seen_devices = set()
 seen_caches = set()
@@ -145,7 +143,12 @@ for name, expected in EXPECTED_ENGINES.items():
     if missing:
         fail(f"{name} missing required arguments: {', '.join(missing)}")
     if any(arg.startswith("--enable-int8-mamba-checkpoint") for arg in command):
-        fail(f"{name}: int8 mamba checkpoints are incompatible with HiCache")
+        fail(f"{name}: int8 mamba checkpoints are not admitted on this build")
+    if any(
+        arg == "--enable-hierarchical-cache" or arg.startswith("--hicache-size")
+        for arg in command
+    ):
+        fail(f"{name}: HiCache pins ~38.9 GiB Shmem across 4 replicas and exhausts swap on 125 GiB node06")
 
 if seen_devices != {str(gpu) for gpu in range(8)}:
     fail("the GLM replica set must own exactly host GPUs 0-7")

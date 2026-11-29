@@ -1,8 +1,7 @@
 name: qwen38_glm53_kev
 
 # kev-small (0.8B, GPU 3) removed 2026-10-07: idle since it left the upstream
-# list, and its 4.3 GiB co-residency capped glm53-unc-fp8's KV pool at half
-# the requested 500k tokens. The kev-engine network stays attached to the LB.
+# list. The kev-engine network stays attached to the LB.
 #
 # node06's copy is identical except that it pins the LB image literally. Its
 # protected values come from ../qwen38_flash_next/.env, and the running
@@ -35,15 +34,16 @@ services:
               count: all
               capabilities: [utility]
     networks:
-      - qwen-engine
       - glm-engine
       - kev-engine
     environment:
-      # Two stock GLM TP2 replicas (GPUs 4-7) plus the uncensored GLM TP4
-      # replica (GPUs 0-3), restored 2026-10-29; d and e are stopped.
-      RJ_UPSTREAM: http://glm53sm120-b:8000,http://glm53sm120-c:8000,http://glm53-unc-fp8:8000
-      RJ_UPSTREAM_MODELS: glm-5.3-flash,glm-5.3-flash,glm-5.3-flash-uncensored
-      RJ_UPSTREAM_APIS: openai,openai,openai
+      # Four stock GLM TP2 replicas on all eight GPUs (b/c on 4-7, d/e on
+      # 0-3) since 2026-11-28. glm53-unc-fp8 is stopped; its model name stays
+      # an alias of the stock pool so existing clients keep working.
+      RJ_UPSTREAM: http://glm53sm120-b:8000,http://glm53sm120-c:8000,http://glm53sm120-d:8000,http://glm53sm120-e:8000
+      RJ_UPSTREAM_MODELS: glm-5.3-flash,glm-5.3-flash,glm-5.3-flash,glm-5.3-flash
+      RJ_UPSTREAM_APIS: openai,openai,openai,openai
+      RJ_MODEL_ALIASES: glm-5.3-flash-uncensored=glm-5.3-flash
       RJ_UPSTREAM_TOKEN: ${VLLM_API_KEY:?set VLLM_API_KEY in protected mode-0600 .env}
       RJ_UI_AUTH_TOKEN: ${RJ_UI_AUTH_TOKEN:?set RJ_UI_AUTH_TOKEN in protected mode-0600 .env}
       # Ramjet is the API authority: the master token (RJ_UPSTREAM_TOKEN, the
@@ -76,7 +76,7 @@ services:
       # other session on c. The per-path snapshot cap already stops one long
       # prompt from evicting other sessions, so ordinary routing wins.
       RJ_ROUTE_LONG_PROMPT_BYTES: "${RJ_ROUTE_LONG_PROMPT_BYTES:-0}"
-      RJ_ROUTE_LONG_PROMPT_UPSTREAMS: "${RJ_ROUTE_LONG_PROMPT_UPSTREAMS:--,lane,-}"
+      RJ_ROUTE_LONG_PROMPT_UPSTREAMS: "${RJ_ROUTE_LONG_PROMPT_UPSTREAMS:--,lane,-,-}"
       # Long-conversation placement (2026-10-26). Each replica's KV pool is
       # --max-total-tokens=500000, so two ~300k-token agent conversations
       # cannot share one; together they re-prefilled 200-380k tokens on about
@@ -100,12 +100,9 @@ services:
       RJ_MACHINEVIEW_HOST_ROOT: /host
       RJ_MACHINEVIEW_DISKS: /,/prod
       RJ_MACHINEVIEW_STATE_PATH: /machineview/state.json
-      RJ_MACHINEVIEW_UPSTREAM_GPUS: "4,5;6,7;0,1,2,3"
+      RJ_MACHINEVIEW_UPSTREAM_GPUS: "4,5;6,7;0,1;2,3"
 
 networks:
-  qwen-engine:
-    external: true
-    name: qwen38_flash_next_default
   glm-engine:
     external: true
     name: glm53_flash_sm120_default

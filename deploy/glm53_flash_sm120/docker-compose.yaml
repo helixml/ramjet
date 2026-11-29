@@ -95,9 +95,11 @@ x-glm-engine: &glm-engine
     # cache, and the 28-slot pool evicts LRU. Without a per-path cap one
     # 310k-token prompt (~51 chunks) evicted every other session's prefix.
     - --mamba-max-states-per-path=${GLM53_MAMBA_MAX_STATES_PER_PATH:-2}
-    # Host tier for evicted prefixes (KV and linear-attention states), per TP rank.
-    - --enable-hierarchical-cache
-    - --hicache-size=${GLM53_HICACHE_SIZE_GB:-4}
+    # Host HiCache disabled on the 4-replica 125 GiB topology (2026-11-28):
+    # four replicas x 2 ranks pinned ~38.9 GiB of host Shmem, exhausting swap
+    # (8/8 GiB) and swapping out active schedulers (rank_timeout failures)
+    # while contributing only 0.6-1.4% of live cached hits. Four replicas
+    # provide 112 GPU mamba slots and 2M GPU KV tokens directly.
     - --cuda-graph-backend-prefill=breakable
     - --cuda-graph-bs-prefill
     - "64"

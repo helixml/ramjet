@@ -1,17 +1,18 @@
 # GLM-5.3 on node06 (the `qwen38_glm53_kev` project)
 
-**Current shape (2026-10-29).** This Compose project owns only Ramjet, in
-front of three OpenAI-profile upstreams: two stock GLM-5.3-Flash TP2 replicas
-(`glm53sm120-b`, `glm53sm120-c`, GPUs 4-7) and the uncensored GLM TP4 replica
-(`glm53-unc-fp8`, GPUs 0-3, served as `glm-5.3-flash-uncensored`; its Compose
-file is `deploy/glm53_unc_fp8`).
-The `qwen3.8-flash-next` alias for the stock GLM pool was removed on
-2026-11-10; requests for that model now get `404`.
+**Current shape (2026-11-28).** This Compose project owns only Ramjet, in
+front of four stock GLM-5.3-Flash TP2 replicas on all eight GPUs
+(`glm53sm120-b`/`-c` on GPUs 4-7, `glm53sm120-d`/`-e` on GPUs 0-3).
+`RJ_MODEL_ALIASES` keeps `glm-5.3-flash-uncensored` as an alias of the stock
+pool, so clients still naming it are served the stock model.
+The `qwen3.8-flash-next` alias was removed on 2026-11-10; requests for that
+model get `404`.
 
-From 2026-10-26 to 2026-10-29 GPUs 0-3 instead ran two more stock replicas
-(`glm53sm120-d`, `glm53sm120-e`) and the uncensored model was not served.
-Those containers are stopped, not removed; switching back means stopping
-`glm53-unc-fp8`, starting `d`/`e`, and restoring the four-upstream lists.
+From 2026-10-29 to 2026-11-28 GPUs 0-3 ran the uncensored GLM TP4 replica
+(`glm53-unc-fp8`, `deploy/glm53_unc_fp8`) as a third upstream and d/e were
+stopped. That container is stopped, not removed; switching back means
+stopping `glm53sm120-d`/`-e`, starting `glm53-unc-fp8`, and restoring the
+three-upstream lists with no alias.
 
 Long-conversation placement is on (`RJ_ROUTE_LONG_SESSION_TOKENS=100000`,
 capacity 500000 per replica, matching the engines' `--max-total-tokens`).
