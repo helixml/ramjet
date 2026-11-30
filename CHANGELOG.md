@@ -2,9 +2,10 @@
 
 ## 0.11.1 — 2026-11-30
 
-- The machine view's token history now counts only inference requests.
-  `endpoint="other"` pass-through calls (model listings, tokenization and
-  similar) carry no tokens but were counted, roughly doubling the
+- The machine view's token history now counts only generation requests
+  (chat, messages, responses, completions, systemone). Pass-through calls
+  (`endpoint="other"`: model listings, tokenization) and the `states` and
+  `decisions` routes carry no tokens but were counted, roughly doubling the
   "requests over N days" figure on node06. On first load, an older snapshot
   rebuilds each hour's request count from the per-model history; a snapshot
   without per-model history keeps its old counts.

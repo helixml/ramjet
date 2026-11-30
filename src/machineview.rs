@@ -998,19 +998,21 @@ pub fn token_counters(map: &MetricMap) -> TokenCounters {
     }
 }
 
-/// Requests that reached an inference endpoint. `ramjet_requests_total` also
-/// counts `endpoint="other"` pass-through calls such as model listings and
-/// tokenization, which carry no tokens and would otherwise inflate the
-/// request count shown beside token volume.
+/// Requests to a generation endpoint, the only class the proxy records token
+/// usage for (`Endpoint::is_generation`). `ramjet_requests_total` also counts
+/// pass-through calls (`other`: model listings, tokenization) and the
+/// structured-decision routes (`states`, `decisions`); none of them carry
+/// tokens, so counting them would inflate the request count shown beside
+/// token volume. Generation requests count at any status.
 fn inference_requests(map: &MetricMap) -> Option<f64> {
     let entries = map.get("ramjet_requests_total")?;
     Some(
         entries
             .iter()
             .filter(|(labels, _)| {
-                !labels
-                    .iter()
-                    .any(|(key, value)| key == "endpoint" && value == "other")
+                labels.iter().any(|(key, value)| {
+                    key == "endpoint" && crate::shims::Endpoint::is_generation_label(value)
+                })
             })
             .map(|(_, value)| value)
             .sum(),
@@ -2998,7 +3000,10 @@ mod tests {
             "ramjet_cached_prompt_tokens_total 789\n",
             "ramjet_requests_total{endpoint=\"chat\",code=\"200\"} 3\n",
             "ramjet_requests_total{endpoint=\"completions\",code=\"400\"} 4\n",
+            "ramjet_requests_total{endpoint=\"messages\",code=\"200\"} 2\n",
             "ramjet_requests_total{endpoint=\"other\",code=\"200\"} 50\n",
+            "ramjet_requests_total{endpoint=\"states\",code=\"200\"} 20\n",
+            "ramjet_requests_total{endpoint=\"decisions\",code=\"200\"} 30\n",
         ));
         let counters = token_counters(&map);
         assert_eq!(counters.prompt, Some(1234.0));
@@ -3006,8 +3011,8 @@ mod tests {
         assert_eq!(counters.cached, Some(789.0));
         assert_eq!(
             counters.requests,
-            Some(7.0),
-            "inference series are summed; endpoint=\"other\" is excluded"
+            Some(9.0),
+            "generation series are summed; other/states/decisions are excluded"
         );
         assert_eq!(token_counters(&MetricMap::new()), TokenCounters::default());
     }

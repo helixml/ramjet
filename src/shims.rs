@@ -15,6 +15,17 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
+    pub const ALL: [Self; 8] = [
+        Self::Chat,
+        Self::Messages,
+        Self::Responses,
+        Self::Completions,
+        Self::SystemOne,
+        Self::States,
+        Self::Decisions,
+        Self::Other,
+    ];
+
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +46,14 @@ impl Endpoint {
             self,
             Self::Chat | Self::Messages | Self::Responses | Self::Completions | Self::SystemOne
         )
+    }
+
+    /// Whether a published `endpoint` metric label names a generation class.
+    #[must_use]
+    pub fn is_generation_label(label: &str) -> bool {
+        Self::ALL
+            .iter()
+            .any(|endpoint| endpoint.is_generation() && endpoint.label() == label)
     }
 }
 
