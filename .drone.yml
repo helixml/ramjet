@@ -130,7 +130,7 @@ steps:
         mkdir -p /kaniko/.docker
         printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$auth" >/kaniko/.docker/config.json
         exec /kaniko/executor --context . --dockerfile Dockerfile.deps \
-          --destination ghcr.io/helixml/ramjet:rust-deps-sha256-a572421a742e556624eb06df6118da5ef493783be8d94c6ce96823088b41294c \
+          --destination ghcr.io/helixml/ramjet:rust-deps-sha256-e8b190746a49fb371419206caab042e326d978185a6f1cf1948be5b5c57509e7 \
           --cache=true --cache-repo=ghcr.io/helixml/ramjet-build-cache \
           --cache-ttl=336h --snapshot-mode=redo --reproducible
     when:

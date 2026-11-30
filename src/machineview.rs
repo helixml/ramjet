@@ -70,8 +70,11 @@ const MAX_MODEL_TOKEN_HISTORIES: usize = 64;
 const MAX_MODEL_LABEL_BYTES: usize = 256;
 const MAX_DISKS: usize = 16;
 /// Version 1 files carry samples only, version 2 adds aggregate token history,
-/// and version 3 adds per-model token history. Older snapshots remain valid.
-const STATE_VERSION: u32 = 3;
+/// version 3 adds per-model token history, and version 4 counts only inference
+/// requests in the aggregate history. Older snapshots remain valid.
+const STATE_VERSION: u32 = 4;
+/// First version whose aggregate `requests` excludes non-inference calls.
+const INFERENCE_REQUESTS_STATE_VERSION: u32 = 4;
 const MIN_STATE_VERSION: u32 = 1;
 /// Static assets must be small dashboard files; refuse to stream anything
 /// that plainly is not part of the built bundle.
@@ -991,8 +994,27 @@ pub fn token_counters(map: &MetricMap) -> TokenCounters {
         prompt: metric_sum(map, "ramjet_prompt_tokens_total"),
         completion: metric_sum(map, "ramjet_completion_tokens_total"),
         cached: metric_sum(map, "ramjet_cached_prompt_tokens_total"),
-        requests: metric_sum(map, "ramjet_requests_total"),
+        requests: inference_requests(map),
     }
+}
+
+/// Requests that reached an inference endpoint. `ramjet_requests_total` also
+/// counts `endpoint="other"` pass-through calls such as model listings and
+/// tokenization, which carry no tokens and would otherwise inflate the
+/// request count shown beside token volume.
+fn inference_requests(map: &MetricMap) -> Option<f64> {
+    let entries = map.get("ramjet_requests_total")?;
+    Some(
+        entries
+            .iter()
+            .filter(|(labels, _)| {
+                !labels
+                    .iter()
+                    .any(|(key, value)| key == "endpoint" && value == "other")
+            })
+            .map(|(_, value)| value)
+            .sum(),
+    )
 }
 
 /// Reads the same cumulative counters split by the bounded configured-model
@@ -1684,7 +1706,29 @@ fn load_state(path: &Path) -> Option<(Vec<Sample>, Vec<TokenBucket>, Vec<ModelTo
     state.model_tokens.sort_by(|a, b| a.model.cmp(&b.model));
     state.model_tokens.dedup_by(|a, b| a.model == b.model);
     state.model_tokens.truncate(MAX_MODEL_TOKEN_HISTORIES);
+    if state.version < INFERENCE_REQUESTS_STATE_VERSION {
+        recount_requests_from_models(&mut state.tokens, &state.model_tokens);
+    }
     Some((state.samples, state.tokens, state.model_tokens))
+}
+
+/// Older aggregate history counted every proxied call as a request. Where
+/// per-model history exists, its request counts are inference requests, so
+/// they replace the aggregate count hour by hour. Without per-model history
+/// the old counts are the only record and are kept.
+fn recount_requests_from_models(tokens: &mut [TokenBucket], model_tokens: &[ModelTokenHistory]) {
+    if model_tokens.is_empty() {
+        return;
+    }
+    let mut by_hour: BTreeMap<u64, f64> = BTreeMap::new();
+    for history in model_tokens {
+        for bucket in &history.buckets {
+            *by_hour.entry(bucket.t).or_default() += bucket.requests;
+        }
+    }
+    for bucket in tokens {
+        bucket.requests = by_hour.get(&bucket.t).copied().unwrap_or(0.0);
+    }
 }
 
 // --- Live stream ------------------------------------------------------------
@@ -2698,6 +2742,53 @@ mod tests {
     }
 
     #[test]
+    fn version_three_state_recounts_requests_from_model_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "machineview-v3-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("state.json");
+        let bucket = |t: u64, requests: f64| TokenBucket {
+            t,
+            prompt: 10.0,
+            completion: 1.0,
+            cached: 5.0,
+            requests,
+        };
+        let v3 = serde_json::json!({
+            "version": 3,
+            "samples": [],
+            "tokens": [bucket(0, 90.0), bucket(HOUR_MS, 40.0)],
+            "model_tokens": [
+                {"model": "a", "buckets": [bucket(0, 3.0)]},
+                {"model": "b", "buckets": [bucket(0, 4.0)]},
+            ],
+        });
+        std::fs::write(&path, serde_json::to_vec(&v3).expect("encode")).expect("write v3");
+        let (_, tokens, _) = load_state(&path).expect("v3 state loads");
+        assert_eq!(
+            tokens.iter().map(|b| b.requests).collect::<Vec<_>>(),
+            [7.0, 0.0],
+            "per-model inference requests replace the inflated aggregate"
+        );
+        assert_eq!(
+            tokens[0],
+            TokenBucket {
+                requests: 7.0,
+                ..bucket(0, 0.0)
+            },
+            "token volume is untouched"
+        );
+
+        persist_state(&path, &[], &tokens, &[]).expect("persist v4");
+        let (_, reloaded, _) = load_state(&path).expect("v4 state loads");
+        assert_eq!(reloaded, tokens, "current-version state is not recounted");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn version_one_state_without_tokens_still_loads() {
         let dir = std::env::temp_dir().join(format!(
             "machineview-v1-{}-{}",
@@ -2905,14 +2996,19 @@ mod tests {
             "ramjet_prompt_tokens_total 1234\n",
             "ramjet_completion_tokens_total 56\n",
             "ramjet_cached_prompt_tokens_total 789\n",
-            "ramjet_requests_total{route=\"chat\"} 3\n",
-            "ramjet_requests_total{route=\"completions\"} 4\n",
+            "ramjet_requests_total{endpoint=\"chat\",code=\"200\"} 3\n",
+            "ramjet_requests_total{endpoint=\"completions\",code=\"400\"} 4\n",
+            "ramjet_requests_total{endpoint=\"other\",code=\"200\"} 50\n",
         ));
         let counters = token_counters(&map);
         assert_eq!(counters.prompt, Some(1234.0));
         assert_eq!(counters.completion, Some(56.0));
         assert_eq!(counters.cached, Some(789.0));
-        assert_eq!(counters.requests, Some(7.0), "labelled series are summed");
+        assert_eq!(
+            counters.requests,
+            Some(7.0),
+            "inference series are summed; endpoint=\"other\" is excluded"
+        );
         assert_eq!(token_counters(&MetricMap::new()), TokenCounters::default());
     }
 
