@@ -453,6 +453,52 @@ def live_set(requests, horizon_ms, state_bytes, kv_bytes_per_token, useful_only)
     }
 
 
+def budgeted_retention(requests, budget_bytes, horizon_ms, min_prompt_tokens, any_replica, args):
+    """Replay FIFO retention using only tails already built at each request start."""
+    events = sorted(
+        (time_ms, finished, index)
+        for index, request in enumerate(requests)
+        for time_ms, finished in ((request.start_ms, False), (request.finish_ms, True))
+    )
+    cache = collections.OrderedDict()
+    used_bytes = peak_bytes = helped = recovered = 0
+    for time_ms, finished, index in events:
+        while cache and horizon_ms is not None:
+            oldest_ms, _ = next(iter(cache.values()))
+            if time_ms - oldest_ms <= horizon_ms:
+                break
+            _, (_, size) = cache.popitem(last=False)
+            used_bytes -= size
+        request = requests[index]
+        if not finished:
+            link = request.link
+            if link is None or (not any_replica and link.upstream != request.upstream):
+                continue
+            stored = cache.pop(link.predecessor, None)
+            if stored is None:
+                continue
+            used_bytes -= stored[1]
+            predecessor = requests[link.predecessor]
+            gain = min(request.prompt_tokens, predecessor.prompt_tokens) - request.cached_tokens
+            if gain >= max(args.miss_min_tokens, args.miss_min_fraction * request.prompt_tokens):
+                helped += 1
+                recovered += gain
+            continue
+        if request.prompt_tokens < min_prompt_tokens:
+            continue
+        tokens = request.prompt_tokens + request.completion_tokens
+        size = math.ceil(args.state_bytes + args.kv_bytes_per_token * tokens)
+        if size > budget_bytes:
+            continue
+        while used_bytes + size > budget_bytes:
+            _, (_, evicted_size) = cache.popitem(last=False)
+            used_bytes -= evicted_size
+        cache[index] = time_ms, size
+        used_bytes += size
+        peak_bytes = max(peak_bytes, used_bytes)
+    return {"requests_helped": helped, "avoidable_tokens": round(recovered), "peak_bytes": peak_bytes}
+
+
 def analyze(requests, first_seen, args):
     link_turns(requests)
     span_ms = max(1, max(r.finish_ms for r in requests) - min(r.start_ms for r in requests))
@@ -729,6 +775,15 @@ def render(result, out):
             f"mean {row['mean_snapshots']:>8} snapshots {_gb(row['mean_bytes']):>10}",
             file=out,
         )
+    if result.get("budgeted_retention"):
+        print("\nBudgeted continuation snapshots:", file=out)
+        for row in result["budgeted_retention"]:
+            print(
+                f"  {row['scope']:<12} {row['horizon']:>5} {row['budget_gib']:>4} GiB"
+                f" helped {row['requests_helped']:>5} avoided {row['avoidable_tokens']:>12,}"
+                f" peak {_gb(row['peak_bytes'])}",
+                file=out,
+            )
 
 
 def main(argv=None):
@@ -746,6 +801,14 @@ def main(argv=None):
         help="drop requests starting in START..END (repeatable), e.g. synthetic replays",
     )
     parser.add_argument("--horizons", type=parse_horizons, default=parse_horizons(DEFAULT_HORIZONS))
+    parser.add_argument(
+        "--retention-budget-gib", type=int, action="append", default=[],
+        help="replay a bounded FIFO tier at this budget for each horizon (repeatable)",
+    )
+    parser.add_argument(
+        "--retention-min-prompt-tokens", type=int, default=50_000,
+        help="admit only completed turns at or above this prompt size",
+    )
     parser.add_argument("--miss-min-tokens", type=float, default=2048)
     parser.add_argument("--miss-min-fraction", type=float, default=0.02)
     # GLM-5.3-Flash SM120 TP2 defaults; see docs/glm_snapshot_roi.md for provenance.
@@ -764,6 +827,12 @@ def main(argv=None):
     )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if any(budget <= 0 for budget in args.retention_budget_gib) or args.retention_min_prompt_tokens < 0:
+        parser.error("retention budgets must be positive and minimum prompt tokens non-negative")
+    if args.retention_budget_gib and not all(
+        math.isfinite(value) and value >= 0 for value in (args.state_bytes, args.kv_bytes_per_token)
+    ):
+        parser.error("snapshot state and KV byte costs must be finite and non-negative")
     args.censor_window_ms = int(args.censor_window_seconds * 1000)
     requests, first_seen, skipped = pair_requests(
         read_sources(args.sources, args.compose_match), args.upstreams, args.since, args.until, args.exclude
@@ -772,6 +841,22 @@ def main(argv=None):
         raise SystemExit("no completed v11+ requests with usage for the selected upstreams")
     result = analyze(requests, first_seen, args)
     result["coverage"]["skipped"] = dict(sorted(skipped.items()))
+    if args.retention_budget_gib:
+        result["budgeted_retention"] = [
+            {
+                "scope": scope,
+                "horizon": horizon_label(horizon_ms),
+                "budget_gib": budget,
+                "min_prompt_tokens": args.retention_min_prompt_tokens,
+                **budgeted_retention(
+                    requests, budget * 2**30, horizon_ms, args.retention_min_prompt_tokens,
+                    scope == "any_replica", args,
+                ),
+            }
+            for scope in ("same_replica", "any_replica")
+            for horizon_ms in args.horizons
+            for budget in args.retention_budget_gib
+        ]
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:

@@ -109,6 +109,13 @@ question above. Three things were broken or missing around it.
 
 `bench/snapshot_roi.py` produces the horizon replay, miss analysis, and tier
 sizing below.
+The optional `--retention-budget-gib` replay admits completed conversation
+tails in timestamp order, expires them at the selected horizon, and evicts
+the oldest snapshot when the budget fills. It credits only inferred
+continuations whose predecessor was still present at request start. Use
+this to estimate how a fixed budget changes recoverable work. The model
+assumes that capture and restore are available and excludes their runtime
+cost.
 
 ## 3. Retention-horizon replay
 
