@@ -1,5 +1,117 @@
 # node06 experiment journal
 
+## 2026-12-02 — DGX autoresearch methods on node06 GLM-5.3-Flash
+
+**Workload.** Adapted the upstream coding harness's three-way test gate and
+separate stream-phase timing. The Ramjet coding-task runner reports time
+through grading for a passing attempt. The protocol runner measures the
+first reasoning, visible-text, and tool-call deltas independently. The
+mixed-load runner reports generation-event gaps that intersect the long
+request's start-to-first-delta interval and can reconcile SGLang work directly
+against the same engine's native counters.
+[Upstream reference](https://github.com/tobi/dgx-station-autoresearch/tree/fe3c0b7d625ab0025fafd5605436370d9e29d5f4/benchmarks/pi-coding-bench).
+
+**Production replay.** On-box aggregates from 06:57:15–18:57:15 UTC on
+December 2 contained 4,962 HTTP 200 turns with stream timings and complete
+usage. The 101 requests at 128k or longer with less than half the prompt
+cached had 95.2 s p95 TTFT, versus 4.8 s for the 1,265 with at least half
+cached. Ramjet marked all replicas crowded on 58 of the 101. Median
+best visible prefix overlap on any replica was 23.9%. Static alpha replay
+favoring lower load traded away observed overlap. It does not predict new
+KV state or latency.
+
+**Retention.** The wider 6,980-request cohort includes complete non-streaming
+turns. On these, an inferred same-replica five-minute retention upper bound
+would recover 11.2M tokens, or 21.3% of uncached work. The model estimated
+54 GB peak for retaining all tails and 14 GB if only useful tails could be
+picked in advance. A forward replay storing tails of at least 50k tokens
+for five minutes in an 8 GiB oldest-first budget recovered 7.3M uncached
+tokens across 23 turns on the original replica. This model still grants
+capture and restore at the observed linked turn and has no transfer or
+host-memory cost. Full swap and the prior rank timeouts rule out restoring
+fleet HiCache behind this evidence alone.
+
+**SM120 MoE.** The pinned CUDA 13.0 assembler compiled a mixed
+E4M3-activation × E2M1-weight instruction with UE8M0 scales and rejected the
+same instruction with UE4M3. Checkpoint metadata confirms K32 float E4M3
+weight scales. Of 409,600 scale values sampled across layers, experts and
+projections, 88.07% were non-powers of two. Direct nearest-power-of-two
+replacement changed weight scales by 17.91% mean and 33.33% max relative
+error. The pinned SGLang W4A8 helper takes signed INT4 weights. This rules
+out both as drop-in replacements for the production checkpoint. A native
+SM120 candidate needs an independent scale-preserving design and numerical
+gate. [NVIDIA instruction formats](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-instructions-mma).
+
+**Startup.** The resident peers reported 1,196–1,198 s of loading inside
+1,252–1,255 s tokenizer readiness. Measured graph capture was about
+18–21 s per replica. The control canary on the same storage measured 729 s
+loading and 848 s from container start to HTTP readiness. The 178.0 GB
+checkpoint spans 90 ZFS-hosted safetensors. The pinned ModelOpt dispatcher
+takes precedence over the ordinary TP-sharded-state loader, and the image
+lacks the optional fastsafetensors package. The observed limit is weight
+loading. Deferring graph capture buys little and moves warmup into serving.
+
+**Isolated serving control.** Same production image
+`sha256:faec1edf65b6…`, GLM checkpoint `ee0989a944b0…`, GPUs 0–1 at the
+350 W configured cap, EAGLE adaptive, HiCache off, 6,144-token prefill
+budget. The shared Ramjet and three peer container identities were kept
+intact. Synthetic workload inputs were salted per cell. Each cell ran three
+repetitions of one cold prefill and three 512-token decoder streams.
+
+| Order and actual prefill size | Cold prefill TTFT p95 | Decoder TTFT p95 | Decoder overlap gap p95 (samples) | Median aggregate decoder tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Decode first, 33.5k | 4.18 s | 0.286 s | 3.32 s (90) | 182.7 |
+| Decode first, 67.0k | 8.56 s | 0.302 s | 7.44 s (156) | 121.8 |
+| Prefill first, 33.5k | 4.39 s | 4.34 s | 0.035 s (2) | 181.8 |
+| Prefill first, 67.0k | 8.84 s | 8.78 s | 0.031 s (4) | 119.0 |
+
+All 48 requests and response token totals exactly matched native SGLang
+counters. Cached input was zero across the measured cells. The overlap
+column measures payload-bearing SSE event gaps, with few observations in
+the prefill-first cells because decoders generally started near the end
+of the prefill. Control thermal journal passed at 30 °C maximum intake
+and 77/79 °C peak on the isolated GPUs. No observed runtime or late JIT
+markers entered the cells.
+
+**Candidate disposition.** The 4,096-token arm stopped before readiness
+after 813.8 s when the guard lost telemetry. Its first restoration watchdog
+also lost telemetry. An independent recovery monitor subsequently verified
+the exact original container healthy and all four replicas routed at
+19:56:05 UTC. It reproduced 19 bounded per-call `nvidia-smi` timeouts
+while intake rechecks remained available. A persistent NVIDIA SMI source
+produced 137 complete eight-GPU frames with a 0.874 s maximum observed gap.
+Its guarded read-only dry run passed, and disconnecting the source caused
+the guard to stop a subsequent dry run after three misses. The retry used
+the same readings, temperature thresholds and fail-closed limits.
+
+The 6,144-token arm with `--prefill-decode-interval=1` was stopped
+before readiness when an existing peer failed Ramjet's 20-second
+generation readiness probe, temporarily leaving two healthy routed
+replicas. Direct HTTP liveness still returned 200 on the affected peer.
+The canary guard had 186 successful samples and zero retries at the
+operator stop. The affected peer recovered without a restart. The
+4,096-token retry and live Claude Code run remained unmeasured. The
+candidates did not establish a serving gain.
+
+**Final restore.** The original container returned after 822 s. Verified
+4/4 routed replicas at 20:15:36 UTC with the canonical image and Compose
+service hashes. Ramjet and the three peers retained their original process
+identities. The restore journal passed with zero telemetry retries, and the
+experiment containers, network and sampler socket were removed.
+
+**Kernel hardware check.** On one isolated SM120 GPU, a guarded
+one-warp probe failed all 128 exact comparisons. Its first and last outputs
+were one quarter of their scalar references. The follow-up tests all 16
+E2M1 values across five byte layouts before comparing the scaled outputs.
+It compiled for `sm_120a` with mixed QMMA instructions. The GPU run was
+cancelled with the reservation.
+
+Owner-only evidence is on node06 in
+`/home/luke/inference/glm53_flash_sm120/.experiments/` under
+`20261202T191037Z-dgx-fairness` and `20261202T193007Z-dgx-interval`.
+Each contains the rendered canary, raw per-cell results when measured,
+startup records, thermal journals, and rollback evidence.
+
 ## 2026-11-29 — Four-replica GLM-5.3-Flash TP2: 350 W GPU power cap (eliminates thermal throttling) and HiCache removal (−35.5 GiB Shmem, 0 B swap)
 
 **Trigger.** Roofline audit against `sybil-solutions/inference-optimisation-skill`
