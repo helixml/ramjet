@@ -22,7 +22,13 @@ guard recorded 307 complete samples, zero retries, and 34 °C peak intake.
 The route journal independently showed two healthy routed peers at
 21:00:47 UTC. The owner removed the canary and restarted the original
 replica. The 4,096-token arm and live coding smoke did not run. No
-scheduler configuration qualified for promotion.
+scheduler configuration qualified for promotion. The original replica reached direct
+readiness in 908 seconds. At 21:16:07 UTC, a separate check under the
+deployment lock confirmed all four replicas routed and healthy, the
+original container and image, canonical Compose service hashes, and
+unchanged identities for the other three replicas and Ramjet. The
+restore guard passed. The canary, experiment network, and sampler socket
+were removed.
 
 Local validation passed all 811 Python tests, the Rust suite, Clippy, the
 release build, and the GLM Compose validator. The coding harness validated
