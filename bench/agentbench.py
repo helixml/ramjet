@@ -46,6 +46,7 @@ REQUIRED_METADATA = (
 )
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "max", "xhigh")
+DELTA_PHASES = ("reasoning", "text", "tool_call")
 
 
 class CorpusError(ValueError):
@@ -281,8 +282,9 @@ class _ChoiceAssembly:
         self.tool_calls = {}
         self.finish_reason = None
         self.generated_at = []
+        self.first_phase_at = {}
 
-    def feed(self, choice):
+    def feed(self, choice, observed_at):
         if choice.get("finish_reason") is not None:
             self.finish_reason = choice["finish_reason"]
         node = choice.get("delta")
@@ -292,12 +294,16 @@ class _ChoiceAssembly:
         content = node.get("content")
         if isinstance(content, str) and content:
             self.content.append(content)
+            if observed_at is not None:
+                self.first_phase_at.setdefault("text", observed_at)
             generated = True
         reasoning = node.get("reasoning_content")
         if not (isinstance(reasoning, str) and reasoning):
             reasoning = node.get("reasoning")
         if isinstance(reasoning, str) and reasoning:
             self.reasoning.append(reasoning)
+            if observed_at is not None:
+                self.first_phase_at.setdefault("reasoning", observed_at)
             generated = True
         for position, delta in enumerate(node.get("tool_calls") or []):
             if not isinstance(delta, dict):
@@ -320,6 +326,8 @@ class _ChoiceAssembly:
                 call["arguments"] += arguments
             elif isinstance(arguments, dict):
                 call["arguments"] += json.dumps(arguments, separators=(",", ":"))
+            if observed_at is not None:
+                self.first_phase_at.setdefault("tool_call", observed_at)
             generated = True
         return generated
 
@@ -350,7 +358,7 @@ class Assembly:
                 continue
             index = choice.get("index", position)
             state = self.choices.setdefault(index, _ChoiceAssembly())
-            if state.feed(choice) and observed_at is not None:
+            if state.feed(choice, observed_at) and observed_at is not None:
                 state.generated_at.append(observed_at)
                 self.generated_at.append(observed_at)
 
@@ -371,8 +379,10 @@ class SSEDecoder:
     def __init__(self, assembly):
         self.assembly = assembly
         self.tail = bytearray()
+        self.last_observed_at = None
 
     def feed(self, chunk, observed_at=None):
+        self.last_observed_at = observed_at
         self.tail.extend(chunk)
         while True:
             newline = self.tail.find(b"\n")
@@ -389,7 +399,7 @@ class SSEDecoder:
 
     def finish(self):
         if self.tail.strip():
-            self.feed(b"\n")
+            self.feed(b"\n", self.last_observed_at)
 
 
 def _json_equal(actual, wanted):
@@ -717,6 +727,19 @@ def turn_record(case, repetition, turn, expectation, body, assembly, route, timi
         for left, right in zip(group, group[1:])
     ]
     ttft = arrivals[0] - started if body["stream"] and arrivals else None
+    phase_latencies = {}
+    for phase in DELTA_PHASES:
+        first = min(
+            (
+                observed_at
+                for choice in assembly.choices.values()
+                if (observed_at := choice.first_phase_at.get(phase)) is not None
+            ),
+            default=None,
+        )
+        phase_latencies[f"first_{phase}_delta_ms"] = (
+            round((first - started) * 1000, 1) if body["stream"] and first is not None else None
+        )
     mean_itl = (
         sum(group[-1] - group[0] for group in choice_arrivals)
         / (completion - len(choice_arrivals))
@@ -745,6 +768,7 @@ def turn_record(case, repetition, turn, expectation, body, assembly, route, timi
         "max_output_tokens": body.get("max_tokens"),
         "first_response_ms": round((first_response - started) * 1000, 1),
         "ttft_ms": round(ttft * 1000, 1) if ttft is not None else None,
+        **phase_latencies,
         "mean_itl_ms": round(mean_itl * 1000, 2) if mean_itl is not None else None,
         "stream_event_gap_ms_median": (
             round(statistics.median(intervals) * 1000, 1) if intervals else None
@@ -996,6 +1020,12 @@ def command_run(args):
         "protocol_valid": len(good),
         "protocol_valid_pct": round(100 * len(good) / len(records), 1) if records else 0,
         "ttft_ms_p95": percentile(ttfts, 0.95),
+        **{
+            f"{key}_p95": percentile(
+                [value for record in records if (value := record.get(key)) is not None], 0.95
+            )
+            for key in (f"first_{phase}_delta_ms" for phase in DELTA_PHASES)
+        },
         "mean_itl_ms_median": round(statistics.median(itls), 2) if itls else None,
         "output_tok_s": round(completion / elapsed, 1) if elapsed else None,
         "total_tok_s": round((prompt + completion) / elapsed, 1) if elapsed else None,

@@ -615,6 +615,36 @@ class AgentBenchTest(unittest.TestCase):
         self.assertEqual(record["mean_itl_ms"], 100.0)
         self.assertEqual(record["stream_event_gap_ms_median"], 100.0)
 
+    def test_stream_reports_first_reasoning_text_and_tool_call_separately(self):
+        assembly = Assembly()
+        events = (
+            (10.0, {"role": "assistant"}),
+            (10.1, {"reasoning_content": "step"}),
+            (10.3, {"tool_calls": [{"index": 0, "function": {"name": "lookup"}}]}),
+            (10.5, {"content": "answer"}),
+            (10.6, {"content": " tail"}),
+        )
+        for timestamp, delta in events:
+            assembly.feed({"choices": [{"index": 0, "delta": delta}]}, timestamp)
+        for streaming in (True, False):
+            _, record = turn_record(
+                case({"mode": "either"}),
+                0,
+                0,
+                {"mode": "either"},
+                {"stream": streaming},
+                assembly,
+                None,
+                (10.0, 10.0, 10.7),
+            )
+            for name, latency in (
+                ("ttft_ms", 100.0),
+                ("first_reasoning_delta_ms", 100.0),
+                ("first_tool_call_delta_ms", 300.0),
+                ("first_text_delta_ms", 500.0),
+            ):
+                self.assertEqual(record[name], latency if streaming else None)
+
     def test_argument_values_distinguish_bool_from_int(self):
         result = {
             "content": "",
