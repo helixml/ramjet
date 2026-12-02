@@ -1,5 +1,24 @@
 # node06 experiment journal
 
+## 2026-12-02 — Node06 DGX qualification rerun
+
+Preflight at 20:52 UTC found four routed GLM-5.3-Flash TP2 replicas, zero
+inflight requests, no reported driver thermal slowdown, and 34 °C intake.
+The rerun reserved GPUs 0–1 from one replica. The experiment owner checks
+peer health and container identity throughout candidate stages and aborts
+on loss of any serving peer. The guard uses fresh frames from the validated
+persistent eight-GPU telemetry source. The shared load balancer stayed
+under the canonical Compose project.
+
+The guarded SM120 numerical probe passed with E2M1 operands shifted two
+bits within each byte. It matched 2,048/2,048 scalar dot-product references
+across the 16 E2M1 encodings and 128/128 externally scaled outputs. This
+qualifies the tested operand layout and scaling arithmetic for the probe.
+Grouped MoE performance still requires a serving kernel.
+
+Artifacts are in the owner-only node06 experiment directory
+`/home/luke/inference/glm53_flash_sm120/.experiments/20261202T205208Z-dgx-r3`.
+
 ## 2026-12-02 — DGX autoresearch methods on node06 GLM-5.3-Flash
 
 **Workload.** Adapted the upstream coding harness's three-way test gate and
