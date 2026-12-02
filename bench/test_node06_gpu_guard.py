@@ -27,7 +27,7 @@ def final_record(path):
 def pid_is_active(pid):
     try:
         raw = pathlib.Path(f"/proc/{pid}/stat").read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return raw[raw.rfind(")") + 2 :].split()[0] != "Z"
 
