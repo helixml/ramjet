@@ -3,7 +3,7 @@
 ## 2026-12-02 — Node06 DGX qualification rerun
 
 Preflight at 20:52 UTC found four routed GLM-5.3-Flash TP2 replicas, zero
-inflight requests, no reported driver thermal slowdown, and 34 °C intake.
+inflight requests, no reported driver thermal slowdown, and 33 °C intake.
 The rerun reserved GPUs 0–1 from one replica. The experiment owner checks
 peer health and container identity throughout candidate stages and aborts
 on loss of any serving peer. The guard uses fresh frames from the validated
@@ -15,6 +15,18 @@ bits within each byte. It matched 2,048/2,048 scalar dot-product references
 across the 16 E2M1 encodings and 128/128 externally scaled outputs. This
 qualifies the tested operand layout and scaling arithmetic for the probe.
 Grouped MoE performance still requires a serving kernel.
+
+The decode-interval canary started at 20:52:39 UTC. The peer-health
+check ended the run at 21:00:41 UTC before model readiness. The thermal
+guard recorded 307 complete samples, zero retries, and 34 °C peak intake.
+The route journal independently showed two healthy routed peers at
+21:00:47 UTC. The owner removed the canary and restarted the original
+replica. The 4,096-token arm and live coding smoke did not run. No
+scheduler configuration qualified for promotion.
+
+Local validation passed all 811 Python tests, the Rust suite, Clippy, the
+release build, and the GLM Compose validator. The coding harness validated
+all ten local reference tasks.
 
 Artifacts are in the owner-only node06 experiment directory
 `/home/luke/inference/glm53_flash_sm120/.experiments/20261202T205208Z-dgx-r3`.
