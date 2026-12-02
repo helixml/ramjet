@@ -119,12 +119,19 @@ def workload_values(body):
         generation_tokens = metric_value(body, generation_name)
         finished_requests = metric_value(body, requests_name)
         if generation_tokens is not None and finished_requests is not None:
+            cached = metric_value(body, cached_prompt_name)
+            # SGLang creates per-source series only on the first positive
+            # cache hit. An exported but empty counter family starts at zero.
+            if cached is None and backend == "sglang" and re.search(
+                rf"^# TYPE {re.escape(cached_prompt_name)} counter$", body, re.MULTILINE
+            ):
+                cached = 0
             return {
                 "backend": backend,
                 "generation_tokens": generation_tokens,
                 "finished_requests": finished_requests,
                 "prompt_tokens": metric_value(body, prompt_name),
-                "cached_prompt_tokens": metric_value(body, cached_prompt_name),
+                "cached_prompt_tokens": cached,
             }
     return {
         "backend": None,
