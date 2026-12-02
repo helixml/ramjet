@@ -109,6 +109,12 @@ class GuardError(RuntimeError):
     pass
 
 
+class TelemetryError(GuardError):
+    def __init__(self, source: str, message: str):
+        super().__init__(message)
+        self.source = source
+
+
 class GuardInterrupted(GuardError):
     def __init__(self, signum: int):
         super().__init__("GPU guard was interrupted")
@@ -675,10 +681,10 @@ def query_air(args: argparse.Namespace) -> tuple[AirReading, ...]:
         ) as response:
             payload = response.read(MAX_AIR_PAYLOAD_BYTES).decode("utf-8", "replace")
     except (urllib.error.URLError, OSError, ValueError) as error:
-        raise GuardError("air telemetry query failed") from error
+        raise TelemetryError("air_query", "air telemetry query failed") from error
     readings = parse_air_metrics(payload)
     if not readings:
-        raise GuardError("air telemetry exposed no intake sensor")
+        raise TelemetryError("air_sensor", "air telemetry exposed no intake sensor")
     return readings
 
 
@@ -711,7 +717,7 @@ def query_gpus(args: argparse.Namespace) -> GpuSample:
                 child.stdout.close()
             if child.poll() is None:
                 threading.Thread(target=child.wait, daemon=True).start()
-        raise GuardError("GPU telemetry query failed") from error
+        raise TelemetryError("gpu_timeout", "GPU telemetry query failed") from error
     except OSError as error:
         if child is not None:
             try:
@@ -722,17 +728,16 @@ def query_gpus(args: argparse.Namespace) -> GpuSample:
                 child.stdout.close()
             if child.poll() is None:
                 threading.Thread(target=child.wait, daemon=True).start()
-        raise GuardError("GPU telemetry query failed") from error
+        raise TelemetryError("gpu_query", "GPU telemetry query failed") from error
     if child.returncode != 0 or len(stdout) > 16 * 1024:
-        raise GuardError("GPU telemetry query failed")
+        raise TelemetryError("gpu_query", "GPU telemetry query failed")
     try:
-        decoded = stdout.decode("utf-8", "strict")
-    except UnicodeError as error:
-        raise GuardError("GPU telemetry query failed") from error
+        gpus = parse_sample(stdout.decode("utf-8", "strict"), args.expected_gpus)
+    except (UnicodeError, GuardError) as error:
+        raise TelemetryError("gpu_sample", "GPU telemetry sample is invalid") from error
     # GPU readings are collected for the journal; the intake-air reading is
     # what the guard actually decides on, so a failure to read it must fail
     # the sample rather than silently produce an ungated one.
-    gpus = parse_sample(decoded, args.expected_gpus)
     return dataclasses.replace(gpus, air=query_air(args))
 
 
@@ -1037,6 +1042,14 @@ def run_guard(
         }
     )
     last_checkpoint = started
+    telemetry_failures: dict[str, int] = {}
+
+    def read_sample(config: argparse.Namespace) -> GpuSample:
+        try:
+            return sampler(config)
+        except TelemetryError as error:
+            telemetry_failures[error.source] = telemetry_failures.get(error.source, 0) + 1
+            raise
 
     def checkpoint(force: bool = False) -> None:
         nonlocal last_checkpoint
@@ -1086,7 +1099,7 @@ def run_guard(
                 result = 128 + interrupted_signal
                 break
             try:
-                sample = sampler(args)
+                sample = read_sample(args)
             except GuardError:
                 # A single slow nvidia-smi is not blindness. On node06 the
                 # driver intermittently exceeds the 2s sample deadline (~1 call
@@ -1231,7 +1244,7 @@ def run_guard(
                 if returncode is not None:
                     record["child_exit_code"] = child_exit_code(returncode)
                     try:
-                        sample = sampler(args)
+                        sample = read_sample(args)
                     except GuardError:
                         consecutive_telemetry_failures += 1
                         record["telemetry_retries"] = (
@@ -1293,7 +1306,7 @@ def run_guard(
                         result = child_exit_code(returncode)
                     break
                 try:
-                    sample = sampler(args)
+                    sample = read_sample(args)
                 except GuardError:
                     consecutive_telemetry_failures += 1
                     record["telemetry_retries"] = (
@@ -1368,7 +1381,7 @@ def run_guard(
         if child is not None and child_tree is not None and child_tree.live():
             try:
                 outcome = terminate_tree(
-                    child_tree, child, args, sampler, observe_sample
+                    child_tree, child, args, read_sample, observe_sample
                 )
                 record["termination_escalated"] = outcome.escalated
                 if outcome.telemetry_failed:
@@ -1380,6 +1393,8 @@ def run_guard(
                 record["status"] = "failed"
                 result = EXIT_INTERNAL
         record["telemetry"] = summary.public()
+        if telemetry_failures:
+            record["telemetry_failures"] = telemetry_failures
         record["duration_seconds"] = round(time.monotonic() - started, 3)
         record["ended_utc"] = utc_now()
         try:
