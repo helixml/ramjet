@@ -1,10 +1,9 @@
 # AGENTS.md — working on ramjet
 
-Guidance for coding agents (and humans) developing and testing ramjet.
-The production deployment is the Qwen3.8-Flash-Next serving stack on
-**node06**; full experiments require GPUs, so they run there, not locally.
-DeepSeek-V4-Flash remains a supported reference deployment and experiment
-surface, but it is not the current node06 production owner.
+Guidance for coding agents and humans developing and testing ramjet.
+Run GPU experiments on **node06** against the active serving stack identified
+below. Keep local validation GPU-free. Qwen3.8-Flash-Next and DeepSeek-V4-Flash
+remain reference deployments and experiment surfaces.
 
 ## Local (no GPUs needed)
 
@@ -615,8 +614,14 @@ and must not become flaky CI thresholds.
 
 ## node06 — the test/production box
 
-node06 is a Tailscale host running two Qwen3.8-Flash-Next vLLM TP4 instances
-behind this LB. Connect with the SSH alias (config already set up):
+Connect to the Tailscale host with the `node06` SSH alias. Production runs
+four SGLang GLM-5.3-Flash TP2 replicas from
+[`deploy/glm53_flash_sm120`](deploy/glm53_flash_sm120/README.md) behind the
+shared Ramjet instance from
+[`deploy/qwen38_glm53_kev`](deploy/qwen38_glm53_kev/README.md).
+Verify the running project and pinned image before selecting a benchmark
+profile. Instructions that name the DeepSeek or Qwen TP4 pair apply to those
+reference deployments.
 
 ### Thermal policy: intake air, not silicon (2026-08-14)
 
