@@ -34,7 +34,8 @@ One single-token rank-0 cell emitted after the peer abort was triggered.
 Its timings are retained as interrupted diagnostic evidence. The
 median was 37.934 µs for the installed FlashInfer W4A16 and 77.024 µs
 for the mixed FP4 candidate (2.03× the baseline latency). Sample p95
-was 38.105 µs and 77.148 µs, respectively. The median and p95 are over
+was 38.105 µs and 77.148 µs, respectively. All 21 paired latency
+ratios were between 2.008× and 2.039×. The median and p95 are over
 21 CUDA-event sample averages, each replaying eight routed inputs six
 times. These eight inputs touched 48 distinct experts. The candidate
 had 4.26% worst normalized RMS difference and 0.99909 minimum cosine
@@ -42,6 +43,17 @@ against the baseline. The maximum graph-to-eager normalized RMS
 difference was 0.50% for FlashInfer and zero for the candidate.
 There are no qualified timing cells, and the larger shapes and rank 1
 remain unmeasured. No candidate was promoted.
+
+The original replica reached direct readiness in 908, 918, and 938
+seconds after the three attempts. All three restore guards passed.
+During the last restore, routing briefly dropped from three peers to
+two after the benchmark container had gone. A subsequent direct check
+found all three peers healthy with unchanged start times and no
+restarts. At 08:11:53 UTC a separate check under the deployment lock
+verified four healthy routed replicas, the original container and
+image, the canonical Compose hashes, and the original identities of
+the three peers and Ramjet. The last restore guard recorded 617
+samples and 30 °C peak intake.
 
 The GPU-free release checks, 811 Python tests, Compose validation,
 pinned-image import, and CUDA 13.0.88 compilation passed. Owner-only
