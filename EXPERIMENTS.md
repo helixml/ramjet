@@ -44,6 +44,15 @@ shift. Its SM120 mixed instruction uses UE8M0 weight scales. The K32
 external E4M3 scale accumulation is the part to evaluate in that
 implementation. The scout made no engine or serving configuration change.
 
+Disassembly confirmed mixed E4M3×E2M1 QMMA for FP4 and HMMA for BF16.
+The original container restarted at 05:50:40 UTC. Its restore helper
+reached direct HTTP readiness after roughly 909 seconds, then exited on
+an unset variable while writing the timing file. The thermal journal
+reported a child error after 577 samples and 30 °C peak intake. At 06:06:19
+UTC an independent check under the deployment lock confirmed four healthy
+routed replicas, the original container and image, canonical Compose
+hashes, unchanged peer and Ramjet identities, and no recent kernel error.
+
 The GPU-free release gate passed, including all 811 Python tests, the
 Rust suite and release build, and the GLM Compose validator and nine
 deployment tests.
