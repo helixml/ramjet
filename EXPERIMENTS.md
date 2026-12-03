@@ -1,5 +1,54 @@
 # node06 experiment journal
 
+## 2026-12-03 — GLM-5.3 routed MoE against production FlashInfer
+
+[The layer comparison](bench/cuda/sm120_moe_ab.py) reads the first
+routed layer from the served checkpoint at revision
+`ee0989a944b0e213589191d7fca63af825a0741e`. It runs the installed
+FlashInfer b12x W4A16 path and the [mixed FP4 candidate](bench/cuda/sm120_routed_fp4.cu)
+on each TP2 rank's real expert weights. Both use the checkpoint's gate,
+top-8 routes, fractional E4M3 weight scales, global scales and the
+SwiGLU limit of 10. The synthetic BF16 hidden states include activation
+outliers. CUDA timing starts at routed input and ends at the combined
+routed-expert output for that rank. Cross-rank all-reduce, the shared
+expert and the rest of model serving are outside the measurement.
+
+The first run was rejected before timing. The benchmark handed physical
+gate/up checkpoint tensors to FlashInfer's up/gate preparation layout.
+Using the explicit gate/up layout reduced the baseline's observed
+relative RMS error against the independent FP32-dequantized checkpoint
+reference from 35.74% to 0.59–0.62% across four fixtures. The candidate
+measured 3.72–4.11% on those fixtures. A second attempt stopped when a
+CUDA graph output differed from eager by 0.47%, above the initial
+0.3% check. The final harness records replay drift and separately gates
+the timed output's qualification.
+
+The final attempt started from four healthy replicas and reserved
+GPUs 0–1 only. The peer-health guard stopped the run at 07:55:54 UTC
+when another serving replica lost routing eligibility. It recovered
+without a restart and returned HTTP 200 by 07:56:24 UTC. No Xid or OOM
+was found in the bounded kernel log window. The benchmark's thermal
+journal ended as interrupted at 30 °C peak intake.
+
+One single-token rank-0 cell emitted after the peer abort was triggered.
+Its timings are retained as interrupted diagnostic evidence. The
+median was 37.934 µs for the installed FlashInfer W4A16 and 77.024 µs
+for the mixed FP4 candidate (2.03× the baseline latency). Sample p95
+was 38.105 µs and 77.148 µs, respectively. The median and p95 are over
+21 CUDA-event sample averages, each replaying eight routed inputs six
+times. These eight inputs touched 48 distinct experts. The candidate
+had 4.26% worst normalized RMS difference and 0.99909 minimum cosine
+against the baseline. The maximum graph-to-eager normalized RMS
+difference was 0.50% for FlashInfer and zero for the candidate.
+There are no qualified timing cells, and the larger shapes and rank 1
+remain unmeasured. No candidate was promoted.
+
+The GPU-free release checks, 811 Python tests, Compose validation,
+pinned-image import, and CUDA 13.0.88 compilation passed. Owner-only
+run evidence is under `/home/luke/inference/glm53_flash_sm120/.experiments/`
+in `20261203T072033Z-moe-ab`, `20261203T072425Z-moe-r2` and
+`20261203T074031Z-moe-r3`.
+
 ## 2026-12-03 — SM120 grouped FP4 projection scout
 
 [The CUDA scout](bench/cuda/sm120_grouped_fp4.cu) uses the validated two-bit
