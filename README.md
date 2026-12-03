@@ -277,6 +277,11 @@ authoritative response usage still enforces the token-density gate. See the
 
 </details>
 
+Use the [agent protocol benchmark](bench/agent_cases/README.md) to check
+stream and tool compatibility. The [coding-task benchmark](bench/claude_code_tasks.py)
+measures time to a passing workspace against the original visible tests and
+an independent hidden suite, even when the agent edits the workspace tests.
+
 See [AGENTS.md](AGENTS.md) for the GPU-free inner loop, full release gate, and
 node06 benchmark contract.
 

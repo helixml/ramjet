@@ -178,6 +178,44 @@ class HorizonTest(unittest.TestCase):
         _, result, _ = run(conversation(2 * MINUTE, 10_000))
         self.assertEqual(row(result, "same_replica", "inf")["avoidable_tokens"], 0)
 
+    def test_budgeted_retention_requires_fit_age_and_replica(self):
+        requests, _, _ = run(conversation(2 * MINUTE, 0, second_upstream=2))
+        args = snapshot_roi.argparse.Namespace(
+            state_bytes=1000,
+            kv_bytes_per_token=2,
+            miss_min_tokens=2048,
+            miss_min_fraction=0.02,
+        )
+        for capacity, horizon, any_replica, expected in (
+            (22000, 5 * MINUTE, True, 10000),
+            (22000, 5 * MINUTE, False, 0),
+            (22000, MINUTE, True, 0),
+            (21000, 5 * MINUTE, True, 0),
+        ):
+            with self.subTest(capacity=capacity, horizon=horizon, any_replica=any_replica):
+                retention = snapshot_roi.budgeted_retention(
+                    requests, capacity, horizon, 10000, any_replica, args
+                )
+                self.assertEqual(retention["avoidable_tokens"], expected)
+                self.assertLessEqual(retention["peak_bytes"], capacity)
+
+    def test_budgeted_retention_evicts_before_crediting_a_later_turn(self):
+        stream = conversation(2 * MINUTE, 0)
+        stream.extend((
+            ("c", start(3, T0 + 2_000, 20, [(1, 0, []), (2, 0, [])])),
+            ("c", finish(3, T0 + 3_000, 1, 10_000, 0)),
+        ))
+        requests, _, _ = run(stream)
+        args = snapshot_roi.argparse.Namespace(
+            state_bytes=1000,
+            kv_bytes_per_token=2,
+            miss_min_tokens=2048,
+            miss_min_fraction=0.02,
+        )
+        retention = snapshot_roi.budgeted_retention(requests, 22000, 5 * MINUTE, 10000, False, args)
+        self.assertEqual(retention["requests_helped"], 0)
+        self.assertEqual(retention["peak_bytes"], 21200)
+
     def test_evicted_prefix_is_credited_only_beyond_its_gap(self):
         _, result, _ = run(conversation(2 * HOUR, 0))
         self.assertEqual(row(result, "same_replica", "5m")["avoidable_tokens"], 0)

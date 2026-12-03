@@ -1,5 +1,275 @@
 # node06 experiment journal
 
+## 2026-12-03 — GLM-5.3 routed MoE against production FlashInfer
+
+[The layer comparison](bench/cuda/sm120_moe_ab.py) reads the first
+routed layer from the served checkpoint at revision
+`ee0989a944b0e213589191d7fca63af825a0741e`. It runs the installed
+FlashInfer b12x W4A16 path and the [mixed FP4 candidate](bench/cuda/sm120_routed_fp4.cu)
+on each TP2 rank's real expert weights. Both use the checkpoint's gate,
+top-8 routes, fractional E4M3 weight scales, global scales and the
+SwiGLU limit of 10. The synthetic BF16 hidden states include activation
+outliers. CUDA timing starts at routed input and ends at the combined
+routed-expert output for that rank. Cross-rank all-reduce, the shared
+expert and the rest of model serving are outside the measurement.
+
+The first run was rejected before timing. The benchmark handed physical
+gate/up checkpoint tensors to FlashInfer's up/gate preparation layout.
+Using the explicit gate/up layout reduced the baseline's observed
+relative RMS error against the independent FP32-dequantized checkpoint
+reference from 35.74% to 0.59–0.62% across four fixtures. The candidate
+measured 3.72–4.11% on those fixtures. A second attempt stopped when a
+CUDA graph output differed from eager by 0.47%, above the initial
+0.3% check. The final harness records replay drift and separately gates
+the timed output's qualification.
+
+The final attempt started from four healthy replicas and reserved
+GPUs 0–1 only. The peer-health guard stopped the run at 07:55:54 UTC
+when another serving replica lost routing eligibility. It recovered
+without a restart and returned HTTP 200 by 07:56:24 UTC. No Xid or OOM
+was found in the bounded kernel log window. The benchmark's thermal
+journal ended as interrupted at 30 °C peak intake.
+
+One single-token rank-0 cell emitted after the peer abort was triggered.
+Its timings are retained as interrupted diagnostic evidence. The
+median was 37.934 µs for the installed FlashInfer W4A16 and 77.024 µs
+for the mixed FP4 candidate (2.03× the baseline latency). Sample p95
+was 38.105 µs and 77.148 µs, respectively. All 21 paired latency
+ratios were between 2.008× and 2.039×. The median and p95 are over
+21 CUDA-event sample averages, each replaying eight routed inputs six
+times. These eight inputs touched 48 distinct experts. The candidate
+had 4.26% worst normalized RMS difference and 0.99909 minimum cosine
+against the baseline. The maximum graph-to-eager normalized RMS
+difference was 0.50% for FlashInfer and zero for the candidate.
+There are no qualified timing cells, and the larger shapes and rank 1
+remain unmeasured. No candidate was promoted.
+
+The original replica reached direct readiness in 908, 918, and 938
+seconds after the three attempts. All three restore guards passed.
+During the last restore, routing briefly dropped from three peers to
+two after the benchmark container had gone. A subsequent direct check
+found all three peers healthy with unchanged start times and no
+restarts. At 08:11:53 UTC a separate check under the deployment lock
+verified four healthy routed replicas, the original container and
+image, the canonical Compose hashes, and the original identities of
+the three peers and Ramjet. The last restore guard recorded 617
+samples and 30 °C peak intake.
+
+The GPU-free release checks, 811 Python tests, Compose validation,
+pinned-image import, and CUDA 13.0.88 compilation passed. Owner-only
+run evidence is under `/home/luke/inference/glm53_flash_sm120/.experiments/`
+in `20261203T072033Z-moe-ab`, `20261203T072425Z-moe-r2` and
+`20261203T074031Z-moe-r3`.
+
+## 2026-12-03 — SM120 grouped FP4 projection scout
+
+[The CUDA scout](bench/cuda/sm120_grouped_fp4.cu) uses the validated two-bit
+E2M1 operand shift. Each warp accumulates an unscaled K32 dot product on
+tensor cores, then applies the original E4M3 weight scale in FP32 before
+summing the K blocks. This preserves fractional scale mantissas outside
+the instruction's UE8M0 scale operand.
+
+The first two attempts kept all four replicas resident. GPU 6 had the
+most free VRAM (121 MiB), but initial CUDA memory discovery failed with
+`cudaErrorMemoryAllocation`, including with reduced CUDA work queues.
+All production identities and health checks passed after both attempts.
+
+The isolated scout ran on GPU 0 with GPUs 0–1 reserved from
+`glm53sm120-d`. It used CUDA 13.0.88 from the pinned production image
+`sha256:faec1edf65b6…`. The two arms used identical synthetic E4M3
+activations and E2M1 weights with K32 E4M3 scales. The comparison kernel
+used the same tile mapping and began with BF16 inputs and pre-dequantized
+BF16 weights resident on the GPU. Each arm matched all 172,032 outputs
+of the FP64 CPU reference across 16 experts at N=512 and K=768.
+
+| Rows per expert | BF16 median | Packed FP4 median | BF16 / FP4 |
+| ---: | ---: | ---: | ---: |
+| 1 | 6.515 µs | 4.678 µs | 1.39× |
+| 4 | 7.098 µs | 4.877 µs | 1.46× |
+| 16 | 9.805 µs | 6.080 µs | 1.61× |
+
+Each median uses ten CUDA-event samples of five warmed launches with
+alternating arm order. The isolated guard passed at 29 °C peak intake,
+and the three routed peers kept their health and original identities.
+The scout took about four seconds from guard launch to exit.
+
+The production FlashInfer b12x path already consumes packed FP4 weights
+and BF16 activations. This comparison establishes a working grouped
+projection and a synthetic BF16 timing reference. GLM-5.3's actual MoE
+has 288 routed experts, top-8 routing, a 4,096-wide hidden state and a
+2,048-wide expert intermediate state. Production comparison still needs
+those shapes, activation conversion, routing and the fused SwiGLU
+clamp, plus a quality gate against the current path. The pinned image
+also ships a tiled DeepGEMM FP8×FP4 implementation with the same operand
+shift. Its SM120 mixed instruction uses UE8M0 weight scales. The K32
+external E4M3 scale accumulation is the part to evaluate in that
+implementation. The scout made no engine or serving configuration change.
+
+Disassembly confirmed mixed E4M3×E2M1 QMMA for FP4 and HMMA for BF16.
+The original container restarted at 05:50:40 UTC. Its restore helper
+reached direct HTTP readiness after roughly 909 seconds, then exited on
+an unset variable while writing the timing file. The thermal journal
+reported a child error after 577 samples and 30 °C peak intake. At 06:06:19
+UTC an independent check under the deployment lock confirmed four healthy
+routed replicas, the original container and image, canonical Compose
+hashes, unchanged peer and Ramjet identities, and no recent kernel error.
+
+The GPU-free release gate passed, including all 811 Python tests, the
+Rust suite and release build, and the GLM Compose validator and nine
+deployment tests.
+
+Owner-only artifacts are under
+`/home/luke/inference/glm53_flash_sm120/.experiments/20261203T054743Z-dgx-grouped-fp4-r`.
+
+## 2026-12-02 — Node06 DGX qualification rerun
+
+Preflight at 20:52 UTC found four routed GLM-5.3-Flash TP2 replicas, zero
+inflight requests, no reported driver thermal slowdown, and 33 °C intake.
+The rerun reserved GPUs 0–1 from one replica. The experiment owner checks
+peer health and container identity throughout candidate stages and aborts
+on loss of any serving peer. The guard uses fresh frames from the validated
+persistent eight-GPU telemetry source. The shared load balancer stayed
+under the canonical Compose project.
+
+The guarded SM120 numerical probe passed with E2M1 operands shifted two
+bits within each byte. It matched 2,048/2,048 scalar dot-product references
+across the 16 E2M1 encodings and 128/128 externally scaled outputs. This
+qualifies the tested operand layout and scaling arithmetic for the probe.
+Grouped MoE performance still requires a serving kernel.
+
+The decode-interval canary started at 20:52:39 UTC. The peer-health
+check ended the run at 21:00:41 UTC before model readiness. The thermal
+guard recorded 307 complete samples, zero retries, and 34 °C peak intake.
+The route journal independently showed two healthy routed peers at
+21:00:47 UTC. The owner removed the canary and restarted the original
+replica. The 4,096-token arm and live coding smoke did not run. No
+scheduler configuration qualified for promotion. The original replica reached direct
+readiness in 908 seconds. At 21:16:07 UTC, a separate check under the
+deployment lock confirmed all four replicas routed and healthy, the
+original container and image, canonical Compose service hashes, and
+unchanged identities for the other three replicas and Ramjet. The
+restore guard passed. The canary, experiment network, and sampler socket
+were removed.
+
+Local validation passed all 811 Python tests, the Rust suite, Clippy, the
+release build, and the GLM Compose validator. The coding harness validated
+all ten local reference tasks.
+
+Artifacts are in the owner-only node06 experiment directory
+`/home/luke/inference/glm53_flash_sm120/.experiments/20261202T205208Z-dgx-r3`.
+
+## 2026-12-02 — DGX autoresearch methods on node06 GLM-5.3-Flash
+
+**Workload.** Adapted the upstream coding harness's three-way test gate and
+separate stream-phase timing. The Ramjet coding-task runner reports time
+through grading for a passing attempt. The protocol runner measures the
+first reasoning, visible-text, and tool-call deltas independently. The
+mixed-load runner reports generation-event gaps that intersect the long
+request's start-to-first-delta interval and can reconcile SGLang work directly
+against the same engine's native counters.
+[Upstream reference](https://github.com/tobi/dgx-station-autoresearch/tree/fe3c0b7d625ab0025fafd5605436370d9e29d5f4/benchmarks/pi-coding-bench).
+
+**Production replay.** On-box aggregates from 06:57:15–18:57:15 UTC on
+December 2 contained 4,962 HTTP 200 turns with stream timings and complete
+usage. The 101 requests at 128k or longer with less than half the prompt
+cached had 95.2 s p95 TTFT, versus 4.8 s for the 1,265 with at least half
+cached. Ramjet marked all replicas crowded on 58 of the 101. Median
+best visible prefix overlap on any replica was 23.9%. Static alpha replay
+favoring lower load traded away observed overlap. It does not predict new
+KV state or latency.
+
+**Retention.** The wider 6,980-request cohort includes complete non-streaming
+turns. On these, an inferred same-replica five-minute retention upper bound
+would recover 11.2M tokens, or 21.3% of uncached work. The model estimated
+54 GB peak for retaining all tails and 14 GB if only useful tails could be
+picked in advance. A forward replay storing tails of at least 50k tokens
+for five minutes in an 8 GiB oldest-first budget recovered 7.3M uncached
+tokens across 23 turns on the original replica. This model still grants
+capture and restore at the observed linked turn and has no transfer or
+host-memory cost. Full swap and the prior rank timeouts rule out restoring
+fleet HiCache behind this evidence alone.
+
+**SM120 MoE.** The pinned CUDA 13.0 assembler compiled a mixed
+E4M3-activation × E2M1-weight instruction with UE8M0 scales and rejected the
+same instruction with UE4M3. Checkpoint metadata confirms K32 float E4M3
+weight scales. Of 409,600 scale values sampled across layers, experts and
+projections, 88.07% were non-powers of two. Direct nearest-power-of-two
+replacement changed weight scales by 17.91% mean and 33.33% max relative
+error. The pinned SGLang W4A8 helper takes signed INT4 weights. This rules
+out both as drop-in replacements for the production checkpoint. A native
+SM120 candidate needs an independent scale-preserving design and numerical
+gate. [NVIDIA instruction formats](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-instructions-mma).
+
+**Startup.** The resident peers reported 1,196–1,198 s of loading inside
+1,252–1,255 s tokenizer readiness. Measured graph capture was about
+18–21 s per replica. The control canary on the same storage measured 729 s
+loading and 848 s from container start to HTTP readiness. The 178.0 GB
+checkpoint spans 90 ZFS-hosted safetensors. The pinned ModelOpt dispatcher
+takes precedence over the ordinary TP-sharded-state loader, and the image
+lacks the optional fastsafetensors package. The observed limit is weight
+loading. Deferring graph capture buys little and moves warmup into serving.
+
+**Isolated serving control.** Same production image
+`sha256:faec1edf65b6…`, GLM checkpoint `ee0989a944b0…`, GPUs 0–1 at the
+350 W configured cap, EAGLE adaptive, HiCache off, 6,144-token prefill
+budget. The shared Ramjet and three peer container identities were kept
+intact. Synthetic workload inputs were salted per cell. Each cell ran three
+repetitions of one cold prefill and three 512-token decoder streams.
+
+| Order and actual prefill size | Cold prefill TTFT p95 | Decoder TTFT p95 | Decoder overlap gap p95 (samples) | Median aggregate decoder tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Decode first, 33.5k | 4.18 s | 0.286 s | 3.32 s (90) | 182.7 |
+| Decode first, 67.0k | 8.56 s | 0.302 s | 7.44 s (156) | 121.8 |
+| Prefill first, 33.5k | 4.39 s | 4.34 s | 0.035 s (2) | 181.8 |
+| Prefill first, 67.0k | 8.84 s | 8.78 s | 0.031 s (4) | 119.0 |
+
+All 48 requests and response token totals exactly matched native SGLang
+counters. Cached input was zero across the measured cells. The overlap
+column measures payload-bearing SSE event gaps, with few observations in
+the prefill-first cells because decoders generally started near the end
+of the prefill. Control thermal journal passed at 30 °C maximum intake
+and 77/79 °C peak on the isolated GPUs. No observed runtime or late JIT
+markers entered the cells.
+
+**Candidate disposition.** The 4,096-token arm stopped before readiness
+after 813.8 s when the guard lost telemetry. Its first restoration watchdog
+also lost telemetry. An independent recovery monitor subsequently verified
+the exact original container healthy and all four replicas routed at
+19:56:05 UTC. It reproduced 19 bounded per-call `nvidia-smi` timeouts
+while intake rechecks remained available. A persistent NVIDIA SMI source
+produced 137 complete eight-GPU frames with a 0.874 s maximum observed gap.
+Its guarded read-only dry run passed, and disconnecting the source caused
+the guard to stop a subsequent dry run after three misses. The retry used
+the same readings, temperature thresholds and fail-closed limits.
+
+The 6,144-token arm with `--prefill-decode-interval=1` was stopped
+before readiness when an existing peer failed Ramjet's 20-second
+generation readiness probe, temporarily leaving two healthy routed
+replicas. Direct HTTP liveness still returned 200 on the affected peer.
+The canary guard had 186 successful samples and zero retries at the
+operator stop. The affected peer recovered without a restart. The
+4,096-token retry and live Claude Code run remained unmeasured. The
+candidates did not establish a serving gain.
+
+**Final restore.** The original container returned after 822 s. Verified
+4/4 routed replicas at 20:15:36 UTC with the canonical image and Compose
+service hashes. Ramjet and the three peers retained their original process
+identities. The restore journal passed with zero telemetry retries, and the
+experiment containers, network and sampler socket were removed.
+
+**Kernel hardware check.** On one isolated SM120 GPU, a guarded
+one-warp probe failed all 128 exact comparisons. Its first and last outputs
+were one quarter of their scalar references. The follow-up tests all 16
+E2M1 values across five byte layouts before comparing the scaled outputs.
+It compiled for `sm_120a` with mixed QMMA instructions. The GPU run was
+cancelled with the reservation.
+
+Owner-only evidence is on node06 in
+`/home/luke/inference/glm53_flash_sm120/.experiments/` under
+`20261202T191037Z-dgx-fairness` and `20261202T193007Z-dgx-interval`.
+Each contains the rendered canary, raw per-cell results when measured,
+startup records, thermal journals, and rollback evidence.
+
 ## 2026-11-29 — Four-replica GLM-5.3-Flash TP2: 350 W GPU power cap (eliminates thermal throttling) and HiCache removal (−35.5 GiB Shmem, 0 B swap)
 
 **Trigger.** Roofline audit against `sybil-solutions/inference-optimisation-skill`

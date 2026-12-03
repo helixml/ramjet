@@ -16,6 +16,11 @@ METRICS_URL remains a supported single-endpoint alias. Set
 BENCH_REQUIRE_RECONCILED_SPECULATION=1 to require exact client/native request,
 prompt-token, generation-token, zero-preemption, and speculative-decoding
 reconciliation.
+BENCH_REQUIRE_RECONCILED_USAGE=1 checks requests and reported usage against
+native vLLM or SGLang counters even when speculative counters are unavailable.
+Decoder gaps measure time between payload-bearing SSE events. The overlap
+subset counts gaps that intersect the long request's start-to-first-delta
+interval as seen by the client.
 """
 
 import json
@@ -33,6 +38,7 @@ from engine_metrics import (
     delta as metric_delta,
     fetch as metric_fetch,
     fetch_speculative,
+    fetch_workload,
     speculative_delta,
 )
 
@@ -59,6 +65,7 @@ SPEC_MODE = os.environ.get("BENCH_SPEC_MODE", "enabled").strip().lower()
 REQUIRE_RECONCILED = os.environ.get(
     "BENCH_REQUIRE_RECONCILED_SPECULATION", "0"
 )
+REQUIRE_USAGE = os.environ.get("BENCH_REQUIRE_RECONCILED_USAGE", "0")
 if not TOKEN:
     raise SystemExit("set BENCH_TOKEN or VLLM_API_KEY")
 if min(PREFILL_TOKENS, DECODERS, DECODE_TOKENS, RUNS) <= 0:
@@ -69,6 +76,11 @@ if SPEC_MODE not in {"enabled", "disabled"}:
     raise SystemExit("BENCH_SPEC_MODE must be enabled or disabled")
 if REQUIRE_RECONCILED not in {"0", "1"}:
     raise SystemExit("BENCH_REQUIRE_RECONCILED_SPECULATION must be 0 or 1")
+if REQUIRE_USAGE not in {"0", "1"}:
+    raise SystemExit("BENCH_REQUIRE_RECONCILED_USAGE must be 0 or 1")
+REQUIRE_USAGE = REQUIRE_USAGE == "1"
+if REQUIRE_USAGE and not METRICS_URLS:
+    raise SystemExit("BENCH_REQUIRE_RECONCILED_USAGE=1 requires METRICS_URLS or METRICS_URL")
 REQUIRE_RECONCILED = REQUIRE_RECONCILED == "1"
 if REQUIRE_RECONCILED and not METRICS_URLS:
     raise SystemExit(
@@ -122,6 +134,7 @@ def stream_request(kind, prompt, max_tokens, output, key, first_event=None):
     )
     started = time.perf_counter()
     first = last = None
+    arrivals = []
     prompt_tokens = cached_tokens = completion_tokens = 0
     try:
         with urllib.request.urlopen(request, timeout=900) as response:
@@ -139,6 +152,8 @@ def stream_request(kind, prompt, max_tokens, output, key, first_event=None):
                     now = time.perf_counter()
                     first = first or now
                     last = now
+                    if kind == "decode":
+                        arrivals.append(now)
                     if first_event is not None:
                         first_event.set()
                 usage = event.get("usage") or {}
@@ -162,6 +177,7 @@ def stream_request(kind, prompt, max_tokens, output, key, first_event=None):
             "cached_tokens": cached_tokens,
             "completion_tokens": completion_tokens,
             "route": route,
+            "arrivals": arrivals,
         }
         if not ok:
             output[key]["error"] = "missing_generated_output_or_usage"
@@ -308,7 +324,10 @@ def _snapshot_delta(before, after, key):
     if before is None or after is None:
         return None
     left, right = before.get(key), after.get(key)
-    if left is None or right is None or right < left:
+    if not (
+        left is not None and right is not None
+        and math.isfinite(left) and math.isfinite(right) and right >= left
+    ):
         return None
     return int(right - left)
 
@@ -363,6 +382,56 @@ def reconcile(records, engine, speculative, before_spec=None, after_spec=None):
     }
 
 
+def usage_snapshot():
+    try:
+        return [fetch_workload(url, timeout=30) for url in METRICS_URLS]
+    except Exception:
+        return None
+
+
+def reconcile_usage(records, before, after):
+    good = [record for record in records if record["ok"]]
+    client = {
+        "finished_requests": len(good),
+        "prompt_tokens": sum(record["prompt_tokens"] for record in good),
+        "cached_prompt_tokens": sum(record["cached_tokens"] for record in good),
+        "generation_tokens": sum(record["completion_tokens"] for record in good),
+    }
+    engine = dict.fromkeys(client)
+    if before and after and all(
+        left["backend"] is not None and left["backend"] == right["backend"]
+        for left, right in zip(before, after, strict=True)
+    ):
+        for key in client:
+            deltas = [
+                _snapshot_delta(left, right, key)
+                for left, right in zip(before, after, strict=True)
+            ]
+            if all(value is not None for value in deltas):
+                engine[key] = sum(deltas)
+    return {"client": client, "engine": engine, "reconciled": client == engine}
+
+
+def decoder_gaps(runs):
+    gaps = []
+    during_prefill = []
+    for run in runs:
+        prefill = run["prefill"]
+        for key, record in run.items():
+            if not key.startswith("decode-") or not record["ok"]:
+                continue
+            arrivals = record["arrivals"]
+            for left, right in zip(arrivals, arrivals[1:]):
+                gaps.append(right - left)
+                if (
+                    prefill["ok"]
+                    and right > prefill["started"]
+                    and left < prefill["started"] + prefill["ttft"]
+                ):
+                    during_prefill.append(right - left)
+    return gaps, during_prefill
+
+
 # Prime request handling and decoder kernels without warming a measured prefix.
 warmup = {}
 stream_request("warmup", "Return the number 1.", 16, warmup, "warmup")
@@ -370,11 +439,13 @@ if not warmup.get("warmup", {}).get("ok"):
     raise SystemExit("warmup failed: " + json.dumps(warmup, sort_keys=True))
 
 metrics_before = metric_snapshot()
+usage_before = usage_snapshot() if REQUIRE_USAGE else None
 sampler = AggregatePeakSampler(METRICS_URLS, METRICS_INTERVAL)
 sampler.start()
 runs = [run_mixed(run) for run in range(RUNS)]
 sampler.stop()
 metrics_after = metric_snapshot()
+usage_after = usage_snapshot() if REQUIRE_USAGE else None
 requests = [item for run in runs for item in run.values()]
 errors = [item["error"] for item in requests if not item.get("ok")]
 prefills = [run["prefill"] for run in runs if run.get("prefill", {}).get("ok")]
@@ -413,6 +484,8 @@ speculative = speculative_delta(
 reconciliation = reconcile(
     requests, engine, speculative, combined_before_spec, combined_after_spec
 )
+usage_reconciliation = reconcile_usage(requests, usage_before, usage_after) if REQUIRE_USAGE else None
+gaps, prefill_gaps = decoder_gaps(runs)
 run_route_relationships = []
 for index, run in enumerate(runs):
     prefill_route = run.get("prefill", {}).get("route")
@@ -454,6 +527,14 @@ result = {
     "decoder_requests_failed": DECODERS * RUNS - len(decodes),
     "decoder_ttft_ms_median": round(statistics.median(decode_ttfts) * 1000, 1) if decode_ttfts else None,
     "decoder_ttft_ms_p95": round(percentile(decode_ttfts, 0.95) * 1000, 1) if decode_ttfts else None,
+    "decoder_event_gap_samples": len(gaps),
+    "decoder_event_gap_ms_p95": round(percentile(gaps, 0.95) * 1000, 1) if gaps else None,
+    "decoder_event_gap_ms_max": round(max(gaps) * 1000, 1) if gaps else None,
+    "decoder_prefill_overlap_gap_samples": len(prefill_gaps),
+    "decoder_prefill_overlap_gap_ms_p95": (
+        round(percentile(prefill_gaps, 0.95) * 1000, 1) if prefill_gaps else None
+    ),
+    "decoder_prefill_overlap_gap_ms_max": round(max(prefill_gaps) * 1000, 1) if prefill_gaps else None,
     "decoder_per_stream_tok_s_median": round(statistics.median(decode_rates), 1) if decode_rates else None,
     "decoder_aggregate_tok_s_median": round(statistics.median(aggregate_rates), 1) if aggregate_rates else None,
     "lead_ms": round(LEAD_SECONDS * 1000, 1),
@@ -464,6 +545,7 @@ result = {
     "require_reconciled_speculation": REQUIRE_RECONCILED,
     "speculative": speculative,
     "reconciliation": reconciliation,
+    "usage_reconciliation": usage_reconciliation,
     "prefill_route_counts": {
         route: sum(1 for item in prefills if item.get("route") == route)
         for route in sorted({item.get("route") for item in prefills if item.get("route") is not None})
@@ -481,5 +563,8 @@ if errors:
 measurement_ok = not REQUIRE_RECONCILED or reconciliation["reconciled"]
 if not measurement_ok:
     result["measurement_error"] = "native_metrics_not_reconciled"
+elif usage_reconciliation is not None and not usage_reconciliation["reconciled"]:
+    result["measurement_error"] = "native_usage_not_reconciled"
+    measurement_ok = False
 print(json.dumps(result, sort_keys=True))
 raise SystemExit(0 if not errors and measurement_ok else 1)

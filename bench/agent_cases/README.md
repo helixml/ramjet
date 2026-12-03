@@ -20,6 +20,9 @@ runner emits only structural outcomes, timing/token counters, routing identity,
 and this metadata; it never emits completion text, reasoning, or tool arguments.
 Summaries reduce route headers to fixed `0`, `1`, `missing`, and `other`
 buckets so placement balance is visible without retaining arbitrary values.
+Stream records time the first reasoning, visible-text, and tool-call deltas
+separately. Those times measure when each kind of output reaches the client.
+A tool-call delta can arrive before its arguments are ready to execute.
 
 ```bash
 export BENCH_TOKEN=...

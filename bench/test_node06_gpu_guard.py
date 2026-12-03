@@ -27,7 +27,7 @@ def final_record(path):
 def pid_is_active(pid):
     try:
         raw = pathlib.Path(f"/proc/{pid}/stat").read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return raw[raw.rfind(")") + 2 :].split()[0] != "Z"
 
@@ -286,8 +286,9 @@ class Node06GpuGuardTests(unittest.TestCase):
             args.nvidia_smi = str(fake)
             args.sample_timeout_seconds = 0.25
             started = time.monotonic()
-            with self.assertRaises(guard.GuardError):
+            with self.assertRaises(guard.TelemetryError) as caught:
                 guard.query_gpus(args)
+            self.assertEqual(caught.exception.source, "gpu_timeout")
             self.assertLess(time.monotonic() - started, 1)
             pid = int(pid_path.read_text())
             deadline = time.monotonic() + 1
@@ -785,7 +786,7 @@ class Node06GpuGuardTests(unittest.TestCase):
                 def flaky(args, _remaining=remaining, _real=real):
                     if _remaining[0] > 0:
                         _remaining[0] -= 1
-                        raise guard.GuardError("GPU telemetry query failed")
+                        raise guard.TelemetryError("gpu_timeout", "GPU telemetry query failed")
                     return _real(args)
 
                 with tempfile.TemporaryDirectory() as directory:
@@ -821,6 +822,7 @@ class Node06GpuGuardTests(unittest.TestCase):
                     ), contextlib.redirect_stderr(io.StringIO()):
                         result = guard.run_guard(parsed, flaky)
                     terminal = records(output)[-1]
+                    self.assertEqual(terminal["telemetry_failures"], {"gpu_timeout": failures})
                     if expect_abort:
                         self.assertEqual(result, guard.EXIT_TELEMETRY)
                         self.assertEqual(terminal["reason"], "telemetry_unavailable")
@@ -894,13 +896,14 @@ class AirTemperatureGateTests(unittest.TestCase):
     def test_missing_intake_telemetry_fails_closed(self):
         # An exporter that publishes everything except the intake sensors
         # would otherwise leave the run ungated.
-        with self.assertRaises(guard.GuardError):
+        with self.assertRaises(guard.TelemetryError) as caught:
             exporter = FakeAirExporter(sensor="CPU0_TEMP")
             self.addCleanup(exporter.close)
             args = argparse.Namespace(
                 air_metrics_url=exporter.url, sample_timeout_seconds=2
             )
             guard.query_air(args)
+        self.assertEqual(caught.exception.source, "air_sensor")
 
     def test_an_unreachable_exporter_fails_closed(self):
         args = argparse.Namespace(

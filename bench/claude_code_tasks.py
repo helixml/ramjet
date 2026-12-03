@@ -9,14 +9,15 @@ sees (``hidden/test_hidden.py``) and a reference solution (``solution/``).
 fail on the shipped repository and pass once the reference solution is applied.
 
 ``run`` copies each task into a fresh git workspace, runs ``claude -p`` in
-headless mode against an Anthropic-compatible endpoint, then copies the hidden
-tests in and grades the result. The bearer comes only from the CC_TASKS_TOKEN
+headless mode against an Anthropic-compatible endpoint, then grades the
+submitted workspace against its visible tests, the original visible tests
+and the hidden suite. The bearer comes only from the CC_TASKS_TOKEN
 environment variable. The results file holds one JSON line per attempt with
 pass/fail, hidden-test counts, timings, turn and token counts, and a closed
 failure class; model output and transcripts are never written to it. The
 workspace diff can optionally be kept under ``--artifacts-dir`` for review.
 
-``passed`` is decided by the hidden tests alone; an attempt that hit
+``passed`` requires all three suites to pass. An attempt that hit
 ``--max-turns`` but left a correct workspace still passes, with ``is_error``
 and ``result_subtype`` recording how claude ended. ``failure_class`` is set
 only for failed attempts: timeout, agent_error, no_changes, tests_failed.
@@ -96,7 +97,9 @@ GRADER = r"""
 import json, sys, unittest
 summary = {"run": 0, "failed": 1}
 try:
-    suite = unittest.defaultTestLoader.loadTestsFromName(sys.argv[2])
+    loader = unittest.defaultTestLoader
+    suite = (loader.discover("tests", top_level_dir=".")
+             if sys.argv[2] == "visible" else loader.loadTestsFromName(sys.argv[2]))
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
     # A failing subTest is reported per subtest; count each test method once.
     ids = lambda tests: {getattr(test, "test_case", test).id() for test in tests}
@@ -131,7 +134,7 @@ def task_dirs():
 def check_layout(task_id):
     root = TASKS_DIR / task_id
     errors = []
-    for relative in ("repo/TASK.md", f"hidden/{HIDDEN_MODULE}.py"):
+    for relative in ("repo/TASK.md", "repo/tests/__init__.py", f"hidden/{HIDDEN_MODULE}.py"):
         if not (root / relative).is_file():
             errors.append(f"missing {relative}")
     solution = root / "solution"
@@ -251,11 +254,15 @@ def run_bounded(cmd, *, cwd, env, timeout):
 def grade(workspace, hidden_dir, env, timeout=GRADE_TIMEOUT_SECONDS):
     """Copy the hidden tests into ``workspace`` and run them."""
     shutil.copy2(hidden_dir / f"{HIDDEN_MODULE}.py", workspace / f"{HIDDEN_MODULE}.py")
+    return run_grade(workspace, HIDDEN_MODULE, env, timeout)
+
+
+def run_grade(workspace, suite, env, timeout):
     with tempfile.TemporaryDirectory(prefix="cc-grade-") as scratch:
         summary_path = pathlib.Path(scratch) / "summary.json"
         started = time.monotonic()
         code, _, stderr, timed_out = run_bounded(
-            [sys.executable, "-c", GRADER, str(summary_path), HIDDEN_MODULE],
+            [sys.executable, "-c", GRADER, str(summary_path), suite],
             cwd=workspace,
             env=env,
             timeout=timeout,
@@ -277,10 +284,23 @@ def grade(workspace, hidden_dir, env, timeout=GRADE_TIMEOUT_SECONDS):
 
 
 def run_visible(workspace, env, timeout=120):
-    code, _, _, timed_out = run_bounded(
-        [sys.executable, "-m", "unittest"], cwd=workspace, env=env, timeout=timeout
-    )
-    return code == 0 and not timed_out
+    return run_grade(workspace, "visible", env, timeout)
+
+
+def grade_submission(workspace, task_root, env):
+    with tempfile.TemporaryDirectory(prefix="cc-frozen-grade-") as scratch:
+        frozen = pathlib.Path(scratch) / "workspace"
+
+        def ignore(path, names):
+            if pathlib.Path(path) == workspace:
+                return {".git", "tests", f"{HIDDEN_MODULE}.py"}.intersection(names)
+            return set()
+
+        shutil.copytree(workspace, frozen, symlinks=True, ignore=ignore)
+        copy_tree(task_root / "repo" / "tests", frozen / "tests")
+        original = run_visible(frozen, env)
+        hidden = grade(frozen, task_root / "hidden", env)
+    return run_visible(workspace, env), original, hidden
 
 
 def validate_task(task_id):
@@ -299,13 +319,13 @@ def validate_task(task_id):
 
         original = scratch / "original"
         copy_tree(root / "repo", original)
-        record["visible_fails_on_original"] = not run_visible(original, env)
+        record["visible_fails_on_original"] = not run_visible(original, env)["passed"]
         shipped = grade(original, root / "hidden", env)
 
         solved = scratch / "solved"
         copy_tree(root / "repo", solved)
         copy_tree(root / "solution", solved)
-        record["visible_passes_on_solution"] = run_visible(solved, env)
+        record["visible_passes_on_solution"] = run_visible(solved, env)["passed"]
         reference = grade(solved, root / "hidden", env)
 
     record.update(
@@ -513,11 +533,15 @@ def run_attempt(args, task, repetition, token, claude_version):
 
         grader_env = clean_env(home, scratch)
         changed, diff = workspace_changes(workspace, base, grader_env)
-        graded = grade(workspace, TASKS_DIR / task_id / "hidden", grader_env)
-        write_artifacts(args, task_id, repetition, diff, graded["log"], stderr)
+        visible, original, graded = grade_submission(workspace, TASKS_DIR / task_id, grader_env)
+        graded_wall = time.monotonic() - started
+        write_artifacts(
+            args, task_id, repetition, diff,
+            "\n".join(suite["log"] for suite in (visible, original, graded)), stderr,
+        )
 
         agent_error = exit_code != 0 or fields["is_error"]
-        passed = graded["passed"]
+        passed = all(suite["passed"] for suite in (visible, original, graded))
         return {
             "type": "attempt",
             "task": task_id,
@@ -530,11 +554,16 @@ def run_attempt(args, task, repetition, token, claude_version):
             "started_at": started_at,
             "passed": passed,
             "failure_class": failure_class(passed, timed_out, agent_error, bool(changed)),
+            "visible_tests_run": visible["run"],
+            "visible_tests_passed": visible["passed"],
+            "original_visible_tests_run": original["run"],
+            "original_visible_tests_passed": original["passed"],
             "hidden_tests_run": graded["run"],
             "hidden_tests_failed": graded["failed"],
             "hidden_failed_tests": graded["failed_tests"],
             "grade_seconds": graded["seconds"],
             "wall_seconds": round(wall, 3),
+            "time_to_pass_seconds": round(graded_wall, 3) if passed else None,
             "timed_out": timed_out,
             "exit_code": exit_code,
             "changed_files": len(changed),
@@ -573,6 +602,7 @@ def summarize(records, args, claude_version):
         "passed": passed,
         "pass_rate": round(passed / len(records), 4) if records else None,
         "median_wall_seconds": median(record["wall_seconds"] for record in records),
+        "median_time_to_pass_seconds": median(record.get("time_to_pass_seconds") for record in records),
         "median_turns": median(record.get("num_turns") for record in records),
         "tokens": tokens,
         "total_tokens": sum(tokens.values()),

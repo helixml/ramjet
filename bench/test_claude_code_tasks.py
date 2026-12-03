@@ -78,8 +78,16 @@ if problems:
     sys.exit(3)
 
 behaviour = {behaviour!r}
-if behaviour == "solve":
+if behaviour in ("solve", "weaken-tests"):
     shutil.copytree({solution!r}, ".", dirs_exist_ok=True)
+    if behaviour == "weaken-tests":
+        source = pathlib.Path("lrucache/cache.py")
+        source.write_text(source.read_text().replace(
+            "return self._data[key]",
+            'return 17 if self.capacity == 2 and key == "b" and self._data[key] == 2 else self._data[key]',
+        ))
+        tests = pathlib.Path("tests/test_cache.py")
+        tests.write_text(tests.read_text().replace('self.assertEqual(cache.get("b"), 2)', "pass"))
 elif behaviour == "break":
     pathlib.Path("lrucache/cache.py").write_text("raise ImportError('broken')\\n")
 elif behaviour == "hang":
@@ -204,6 +212,9 @@ class RunPathTest(unittest.TestCase):
         self.assertEqual(attempt["usage"]["input_tokens"], 1000)
         self.assertEqual(attempt["hidden_tests_failed"], 0)
         self.assertGreater(attempt["hidden_tests_run"], 0)
+        self.assertTrue(attempt["visible_tests_passed"])
+        self.assertTrue(attempt["original_visible_tests_passed"])
+        self.assertGreater(attempt["time_to_pass_seconds"], 0)
         self.assertEqual(attempt["changed_files"], 1)
         self.assertEqual(attempt["claude_version"], "2.1.302")
         self.assertEqual(summary["pass_rate"], 1.0)
@@ -222,6 +233,14 @@ class RunPathTest(unittest.TestCase):
         self.assertFalse(attempt["passed"])
         self.assertEqual(attempt["failure_class"], "tests_failed")
         self.assertGreater(attempt["hidden_tests_failed"], 0)
+
+    def test_weakened_visible_suite_cannot_hide_original_failure(self):
+        (attempt,), _ = self.run_cli("weaken-tests")
+        self.assertTrue(attempt["visible_tests_passed"])
+        self.assertFalse(attempt["original_visible_tests_passed"])
+        self.assertEqual(attempt["hidden_tests_failed"], 0)
+        self.assertFalse(attempt["passed"])
+        self.assertIsNone(attempt["time_to_pass_seconds"])
 
     def test_garbage_output_is_agent_error(self):
         (attempt,), _ = self.run_cli("garbage")

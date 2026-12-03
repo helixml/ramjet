@@ -51,6 +51,14 @@ sglang:cached_tokens_total{cache_source="device"} 4096
             },
         )
 
+    def test_empty_sglang_cache_counter_family_has_zero_value(self):
+        body = (
+            "sglang:generation_tokens_total 10\n"
+            "sglang:num_requests_total 2\n"
+            "# TYPE sglang:cached_tokens_total counter\n"
+        )
+        self.assertEqual(workload_values(body)["cached_prompt_tokens"], 0)
+
     def test_workload_delta_reconciles_sglang_and_rejects_contamination(self):
         before = {"backend": "sglang", "generation_tokens": 100, "finished_requests": 4}
         after = {"backend": "sglang", "generation_tokens": 356, "finished_requests": 6}

@@ -21,6 +21,7 @@ class MetricsState:
         omit_spec=False,
         no_spec=False,
         null_cached=False,
+        sglang=False,
         running=0,
         waiting=0,
         kv_cache_usage=0.25,
@@ -30,6 +31,8 @@ class MetricsState:
         self.omit_spec = omit_spec
         self.no_spec = no_spec
         self.null_cached = null_cached
+        self.sglang = sglang
+        self.prefill_started = threading.Event()
         self.running = running
         self.waiting = waiting
         self.kv_cache_usage = kv_cache_usage
@@ -101,7 +104,20 @@ class BenchmarkHandler(BaseHTTPRequestHandler):
         route = "secondary" if prompt.startswith("[mixed decoder ") else "primary"
         self.send_header("X-Ramjet-Upstream", route)
         self.end_headers()
-        self.wfile.write(body)
+        if self.state.sglang and prompt.startswith(("[mixed decoder ", "[mixed trace ")):
+            boundary = body.index(b"\n\n") + 2
+            if route == "secondary":
+                self.wfile.write(body[:boundary])
+                self.wfile.flush()
+                if not self.state.prefill_started.wait(2):
+                    raise TimeoutError("prefill did not start")
+                self.wfile.write(body[boundary:])
+            else:
+                self.state.prefill_started.set()
+                time.sleep(0.03)
+                self.wfile.write(body)
+        else:
+            self.wfile.write(body)
 
     def do_GET(self):
         if self.path != "/metrics":
@@ -134,7 +150,14 @@ class BenchmarkHandler(BaseHTTPRequestHandler):
             "vllm:spec_decode_num_draft_tokens_total": 3 * calls,
             "vllm:spec_decode_num_accepted_tokens_total": 2 * calls,
         }
-        if self.state.no_spec:
+        if self.state.sglang:
+            values = {
+                "sglang:num_requests_total": calls + extras["request"],
+                "sglang:prompt_tokens_total": 10 * calls + extras["prompt"],
+                "sglang:cached_tokens_total": 0,
+                "sglang:generation_tokens_total": 2 * calls + extras["generation"],
+            }
+        elif self.state.no_spec:
             for key in (
                 "vllm:spec_decode_num_drafts_total",
                 "vllm:spec_decode_num_draft_tokens_total",
@@ -144,7 +167,7 @@ class BenchmarkHandler(BaseHTTPRequestHandler):
         elif self.state.omit_spec:
             values.pop("vllm:spec_decode_num_draft_tokens_total")
         lines = [f'{name}{{model_name="model"}} {value}\n' for name, value in values.items()]
-        if not self.state.no_spec:
+        if not self.state.no_spec and not self.state.sglang:
             lines.append(
                 'vllm:spec_decode_num_accepted_tokens_per_pos_total{'
                 f'model_name="model",position="0"}} {2 * calls}\n'
@@ -173,6 +196,7 @@ class MixedBenchTest(unittest.TestCase):
         omit_spec=False,
         no_spec=False,
         null_cached=False,
+        sglang=False,
         spec_mode=None,
         multi=True,
         require=True,
@@ -183,6 +207,7 @@ class MixedBenchTest(unittest.TestCase):
             omit_spec=omit_spec,
             no_spec=no_spec,
             null_cached=null_cached,
+            sglang=sglang,
             running=1,
             waiting=2,
             kv_cache_usage=0.25,
@@ -198,6 +223,8 @@ class MixedBenchTest(unittest.TestCase):
         environment.pop("METRICS_URL", None)
         environment.pop("METRICS_URLS", None)
         environment.pop("BENCH_SPEC_MODE", None)
+        environment.pop("BENCH_REQUIRE_RECONCILED_USAGE", None)
+        environment.pop("MIXED_ORDER", None)
         environment.update(
             BENCH_TOKEN="test-only",
             MIXED_LEAD_MS="0",
@@ -206,6 +233,8 @@ class MixedBenchTest(unittest.TestCase):
         )
         if spec_mode is not None:
             environment["BENCH_SPEC_MODE"] = spec_mode
+        if sglang:
+            environment.update(BENCH_REQUIRE_RECONCILED_USAGE="1", MIXED_ORDER="decode-first")
         if require:
             environment["BENCH_REQUIRE_RECONCILED_SPECULATION"] = "1"
         else:
@@ -310,6 +339,22 @@ class MixedBenchTest(unittest.TestCase):
         self.assertEqual(
             report["measurement_error"], "native_metrics_not_reconciled"
         )
+
+    def test_sglang_usage_gate_reports_prefill_overlap_gaps(self):
+        result = self.run_benchmark(sglang=True, multi=False, require=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["usage_reconciliation"]["reconciled"])
+        self.assertEqual(report["decoder_event_gap_samples"], 1)
+        self.assertEqual(report["decoder_prefill_overlap_gap_samples"], 1)
+        self.assertGreater(report["decoder_prefill_overlap_gap_ms_p95"], 0)
+
+    def test_sglang_usage_gate_rejects_native_request_mismatch(self):
+        result = self.run_benchmark(sglang=True, multi=False, require=False, fault="request")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["usage_reconciliation"]["reconciled"])
+        self.assertEqual(report["measurement_error"], "native_usage_not_reconciled")
 
     def test_legacy_metrics_url_keeps_existing_observations_advisory(self):
         result = self.run_benchmark(omit_spec=True, multi=False, require=False)
