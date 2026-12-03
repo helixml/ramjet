@@ -1,5 +1,56 @@
 # node06 experiment journal
 
+## 2026-12-03 — SM120 grouped FP4 projection scout
+
+[The CUDA scout](bench/cuda/sm120_grouped_fp4.cu) uses the validated two-bit
+E2M1 operand shift. Each warp accumulates an unscaled K32 dot product on
+tensor cores, then applies the original E4M3 weight scale in FP32 before
+summing the K blocks. This preserves fractional scale mantissas outside
+the instruction's UE8M0 scale operand.
+
+The first two attempts kept all four replicas resident. GPU 6 had the
+most free VRAM (121 MiB), but initial CUDA memory discovery failed with
+`cudaErrorMemoryAllocation`, including with reduced CUDA work queues.
+All production identities and health checks passed after both attempts.
+
+The isolated scout ran on GPU 0 with GPUs 0–1 reserved from
+`glm53sm120-d`. It used CUDA 13.0.88 from the pinned production image
+`sha256:faec1edf65b6…`. The two arms used identical synthetic E4M3
+activations and E2M1 weights with K32 E4M3 scales. The comparison kernel
+used the same tile mapping and began with BF16 inputs and pre-dequantized
+BF16 weights resident on the GPU. Each arm matched all 172,032 outputs
+of the FP64 CPU reference across 16 experts at N=512 and K=768.
+
+| Rows per expert | BF16 median | Packed FP4 median | BF16 / FP4 |
+| ---: | ---: | ---: | ---: |
+| 1 | 6.515 µs | 4.678 µs | 1.39× |
+| 4 | 7.098 µs | 4.877 µs | 1.46× |
+| 16 | 9.805 µs | 6.080 µs | 1.61× |
+
+Each median uses ten CUDA-event samples of five warmed launches with
+alternating arm order. The isolated guard passed at 29 °C peak intake,
+and the three routed peers kept their health and original identities.
+The scout took about four seconds from guard launch to exit.
+
+The production FlashInfer b12x path already consumes packed FP4 weights
+and BF16 activations. This comparison establishes a working grouped
+projection and a synthetic BF16 timing reference. GLM-5.3's actual MoE
+has 288 routed experts, top-8 routing, a 4,096-wide hidden state and a
+2,048-wide expert intermediate state. Production comparison still needs
+those shapes, activation conversion, routing and the fused SwiGLU
+clamp, plus a quality gate against the current path. The pinned image
+also ships a tiled DeepGEMM FP8×FP4 implementation with the same operand
+shift. Its SM120 mixed instruction uses UE8M0 weight scales. The K32
+external E4M3 scale accumulation is the part to evaluate in that
+implementation. The scout made no engine or serving configuration change.
+
+The GPU-free release gate passed, including all 811 Python tests, the
+Rust suite and release build, and the GLM Compose validator and nine
+deployment tests.
+
+Owner-only artifacts are under
+`/home/luke/inference/glm53_flash_sm120/.experiments/20261203T054743Z-dgx-grouped-fp4-r`.
+
 ## 2026-12-02 — Node06 DGX qualification rerun
 
 Preflight at 20:52 UTC found four routed GLM-5.3-Flash TP2 replicas, zero
