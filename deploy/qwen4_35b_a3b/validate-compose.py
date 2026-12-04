@@ -141,10 +141,20 @@ def validate(config: dict) -> None:
             seen_devices.add(dev)
 
         volumes = {v.get("target"): v for v in service.get("volumes", [])}
-        if volumes.get("/workspace/model", {}).get("read_only") is not True:
-            fail(f"{name} model mount must be read-only")
-        if volumes.get("/workspace/draft", {}).get("read_only") is not True:
-            fail(f"{name} draft mount must be read-only")
+        model_vol = volumes.get("/workspace/model", {})
+        if (
+            model_vol.get("read_only") is not True
+            or model_vol.get("source")
+            != "/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0"
+        ):
+            fail(f"{name} model mount must be read-only pinned NVFP4 checkpoint")
+        draft_vol = volumes.get("/workspace/draft", {})
+        if (
+            draft_vol.get("read_only") is not True
+            or draft_vol.get("source")
+            != "/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715"
+        ):
+            fail(f"{name} draft mount must be read-only pinned DFlash2 checkpoint")
         cache = volumes.get("/root/.cache", {}).get("source")
         if cache != expected["cache"] or cache in seen_caches:
             fail(f"{name} must use dedicated engine cache {expected['cache']}")
@@ -155,8 +165,11 @@ def validate(config: dict) -> None:
         missing = sorted(REQUIRED_FLAGS - cmd_set)
         if missing:
             fail(f"{name} missing required serving flags: {', '.join(missing)}")
-        if any(arg.startswith("--kv-cache-dtype=") and "fp4" in arg for arg in cmd):
-            fail(f"{name} must not set FP4 KV cache with DFlash2")
+        for idx, arg in enumerate(cmd):
+            if arg.startswith("--kv-cache-dtype=") and "fp4" in arg.lower():
+                fail(f"{name} must not set FP4 KV cache with DFlash2")
+            if arg == "--kv-cache-dtype" and idx + 1 < len(cmd) and "fp4" in cmd[idx + 1].lower():
+                fail(f"{name} must not set FP4 KV cache with DFlash2")
         if any(v.get("source") == "/var/run/docker.sock" for v in service.get("volumes", [])):
             fail(f"{name} must not mount the Docker socket")
 

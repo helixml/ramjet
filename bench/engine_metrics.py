@@ -72,16 +72,16 @@ def metric_value(body, name, required_labels=None):
 
 def _sglang_cached_prompt_tokens(body, prompt_tokens):
     cached = metric_value(body, "sglang:cached_tokens_total")
+    if cached is None and prompt_tokens is not None:
+        uncached = metric_value(body, "sglang:uncached_prompt_tokens_histogram_sum")
+        if uncached is not None:
+            cached = max(0.0, prompt_tokens - uncached)
     # SGLang creates per-source series only on the first positive
     # cache hit. An exported but empty counter family starts at zero.
     if cached is None and re.search(
         r"^# TYPE sglang:cached_tokens_total counter$", body, re.MULTILINE
     ):
         cached = 0.0
-    if cached is None and prompt_tokens is not None:
-        uncached = metric_value(body, "sglang:uncached_prompt_tokens_histogram_sum")
-        if uncached is not None:
-            cached = max(0.0, prompt_tokens - uncached)
     return cached
 
 

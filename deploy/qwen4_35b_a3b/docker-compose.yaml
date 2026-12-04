@@ -41,6 +41,7 @@ x-qwen4-engine: &qwen4-engine
   # GPUs 0-3 sit on NUMA node 0; override cpuset to "12-23,36-47" if placing a
   # replica on GPUs 4-7 (NUMA node 1).
   cpuset: "0-11,24-35"
+  # Allow SGLang's scheduler/CUDA worker threads to adjust scheduling priority.
   cap_add:
     - SYS_NICE
   ulimits:

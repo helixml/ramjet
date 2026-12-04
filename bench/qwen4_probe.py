@@ -243,12 +243,8 @@ def run_smoke(base: str, model: str, token: str) -> dict:
                     "reasoning_effort": "low",
                 },
             )
-            replay_content = (
-                ((replay_resp.get("body") or {}).get("choices") or [{}])[0]
-                .get("message", {})
-                .get("content")
-                or ""
-            )
+            replay_choice = ((replay_resp.get("body") or {}).get("choices") or [{}])[0] or {}
+            replay_content = (replay_choice.get("message") or {}).get("content") or ""
             results["checks"]["tool_replay"] = {
                 "status": replay_resp.get("status"),
                 "wall_s": replay_resp.get("wall_s"),

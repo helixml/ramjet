@@ -54,6 +54,7 @@ sglang:cached_tokens_total{cache_source="device"} 4096
 
     def test_workload_values_derives_sglang_cached_tokens_from_uncached_histogram(self):
         body = (
+            "# TYPE sglang:cached_tokens_total counter\n"
             "sglang:generation_tokens_total 64\n"
             "sglang:num_requests_total 2\n"
             "sglang:prompt_tokens_total 10000\n"

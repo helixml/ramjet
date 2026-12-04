@@ -69,10 +69,18 @@ impl ModelProfile for Qwen4 {
     /// - `(Some(true), Some("low" | "high" | "xhigh"))` -> `effort`
     /// - Conflicting pairs or foreign efforts defer to the remote authority.
     fn apply_reasoning(&self, args: &mut HashMap<String, Value>) -> Result<(), LocalFailure> {
-        let thinking = args
-            .get("enable_thinking")
-            .or_else(|| args.get("thinking"))
-            .and_then(Value::as_bool);
+        let parse_bool = |key: &str| -> Result<Option<bool>, LocalFailure> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Bool(value)) => Ok(Some(*value)),
+                Some(_) => Err(LocalFailure::Unsupported),
+            }
+        };
+        let thinking = match (parse_bool("enable_thinking")?, parse_bool("thinking")?) {
+            (Some(a), Some(b)) if a != b => return Err(LocalFailure::Unsupported),
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         let raw_effort = match args.get("reasoning_effort") {
             None | Some(Value::Null) => None,
             Some(Value::String(effort)) => Some(effort.as_str()),
@@ -168,6 +176,7 @@ mod tests {
         for input in [
             json!({ "enable_thinking": false }),
             json!({ "thinking": false }),
+            json!({ "enable_thinking": null, "thinking": false }),
             json!({ "enable_thinking": false, "reasoning_effort": "off" }),
         ] {
             let mut mapped = args(&input);
@@ -190,6 +199,9 @@ mod tests {
             json!({ "reasoning_effort": "max" }),
             json!({ "enable_thinking": false, "reasoning_effort": "high" }),
             json!({ "enable_thinking": true, "reasoning_effort": "off" }),
+            json!({ "enable_thinking": true, "thinking": false }),
+            json!({ "enable_thinking": "false" }),
+            json!({ "thinking": 0 }),
         ] {
             let mut mapped = args(&input);
             assert!(

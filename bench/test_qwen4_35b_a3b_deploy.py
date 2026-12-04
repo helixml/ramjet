@@ -35,12 +35,14 @@ class Qwen435bDeployTests(unittest.TestCase):
             self.validator.validate(changed)
 
     def test_rejects_fp4_kv_cache_with_dflash(self):
-        changed = copy.deepcopy(self.document)
-        changed["services"]["qwen4-sg-e1"]["command"].append(
-            "--kv-cache-dtype=fp4_e4m3_block16"
-        )
-        with self.assertRaises(ValueError):
-            self.validator.validate(changed)
+        for extra in (
+            ["--kv-cache-dtype=fp4_e4m3_block16"],
+            ["--kv-cache-dtype", "nvfp4"],
+        ):
+            changed = copy.deepcopy(self.document)
+            changed["services"]["qwen4-sg-e1"]["command"].extend(extra)
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.validator.validate(changed)
 
     def test_rejects_duplicate_gpu_reservation(self):
         changed = copy.deepcopy(self.document)

@@ -28,7 +28,7 @@ Canonical single-file engine stack: [`docker-compose.yaml`](./docker-compose.yam
 
 ## Ramjet Load-Balancer Integration (4× TP1 Qwen4 + 2× TP2 GLM-5.3-Flash)
 
-When co-locating 4× TP1 Qwen4 (`GPUs 0–3`) with 2× TP2 GLM-5.3-Flash (`GPUs 4–7`, `glm53sm120-b/c`) behind the shared `ds4-loadbalancer`, attach the `qwen4_35b_a3b_default` network and configure:
+When co-locating 4× TP1 Qwen4 (`GPUs 0–3`) with 2× TP2 GLM-5.3-Flash (`GPUs 4–7`, `glm53sm120-b/c`) behind the shared `ds4-loadbalancer`, use [`../qwen38_glm53_kev/docker-compose.yaml`](../qwen38_glm53_kev/docker-compose.yaml) (partial routing excerpt below):
 
 ```yaml
 RJ_UPSTREAM: http://glm53sm120-b:8000,http://glm53sm120-c:8000,http://qwen4-sg-e0:8000,http://qwen4-sg-e1:8000,http://qwen4-sg-e2:8000,http://qwen4-sg-e3:8000
@@ -39,7 +39,7 @@ RJ_ROUTE_ALPHA: "4"
 RJ_ROUTE_AFFINITY_BASIS: relative
 RJ_ROUTE_PHASE_AWARE_LOAD: "true"
 RJ_ROUTE_LONG_SESSION_TOKENS: "100000"
-RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS: "500000,500000,770000,770000,770000,770000"
+RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS: "500000,500000,772480,772480,772480,772480"
 RJ_TOKENIZER_MODE: "off"
 RJ_EXACT_ROUTE_MODE: "off"
 RJ_KV_EVENT_MODE: "off"
