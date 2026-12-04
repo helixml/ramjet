@@ -13299,3 +13299,26 @@ the qwen4 compose git history (`docker compose up -d qwen4-sg-e2 qwen4-sg-e3`),
 restore `docker-compose.yaml.bak-20261204T124000Z-pre-zero-cool` in
 `/home/luke/inference/qwen38_glm53_kev/`, and recreate the LB under the lock.
 The stopped e2/e3 containers keep their full config and warm nothing.
+
+### First performance cell (same day, guard runs `zc-perf-r1`)
+
+Bounded guard-wrapped sweep (`zc_perf.py`, 512-token prompts, 512 output
+tokens, temp 0, effort low, fresh salts, journal
+`/home/luke/inference/zero_cool_mini/.experiments/zc-perf-r1/`,
+run ids `5bbca694...` direct and `39888ede...` LB, zero errors):
+
+| Shape | Aggregate decode | Per stream | TTFT p50 |
+|---|---|---|---|
+| 1 replica, c1 | 182 tok/s | 182 | 86 ms |
+| 1 replica, c8 | 729 tok/s | 101 | 130 ms |
+| 1 replica, c32 | 1,448 tok/s | 55 | 1.46 s |
+| 2 replicas (LB), c8 | 929 tok/s | 137 | 232 ms |
+| 2 replicas (LB), c32 | 2,027 tok/s | 78 | 215 ms |
+| 2 replicas (LB), c64 | 2,732 tok/s | 54 | 1.41 s |
+
+16k-token prefill: 1.59–1.6 s TTFT single stream (~10.2k prompt tok/s).
+Cache-hit share: not applicable (fresh-salt cold prompts by design). The
+single-stream rate is ~3× lower than the card's B300 TP1 decode
+(519–570 tok/s single-stream at TP=4/EP=4; 5,611 aggregate), consistent with
+RTX PRO 6000 GDDR7 bandwidth vs B300 HBM for a memory-bound 5.4B-active MoE;
+the pair peaks at ~2.7k agg tok/s at c64 on this box.

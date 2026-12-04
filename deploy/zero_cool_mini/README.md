@@ -26,5 +26,21 @@ docker compose -f /home/luke/inference/zero_cool_mini/docker-compose.yaml \
   up -d --no-deps zero-cool-mini-a
 ```
 
+## Measured on node06 (2026-12-04, guard runs `zc-perf-r1`)
+
+512-token prompts, 512 output tokens, temp 0, effort low, fresh salts:
+
+| Shape | Aggregate decode | Per stream | TTFT p50 |
+|---|---|---|---|
+| 1 replica, c1 | 182 tok/s | 182 | 86 ms |
+| 1 replica, c8 | 729 tok/s | 101 | 130 ms |
+| 1 replica, c32 | 1,448 tok/s | 55 | 1.46 s |
+| 2 replicas (LB), c32 | 2,027 tok/s | 78 | 215 ms |
+| 2 replicas (LB), c64 | 2,732 tok/s | 54 | 1.41 s |
+
+16k-token prefill: ~1.6 s TTFT single stream (~10.2k prompt tok/s). Note the
+publisher's B300 numbers (5,611 tok/s aggregate TP1) do not transfer to
+RTX PRO 6000; see EXPERIMENTS.md for the full cells.
+
 Rollback (free GPUs 2-3 for qwen4 again): stop both replicas here, then
 restore `qwen4-sg-e2/e3` from the qwen4 compose git history.
