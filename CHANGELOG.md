@@ -1,7 +1,15 @@
 # Changelog
 
-## 0.11.1 — 2026-11-30
+## 0.11.1 — 2026-12-04
 
+- Qwen4-35B-A3B serving support. Added the `qwen4-35b-a3b` multimodal model
+  profile, allowed Qwen4 `reasoning_effort="off"` (and `"ultra"`) in the
+  request sanitizer without stripping or synthesizing `enable_thinking: true`,
+  and added SGLang `uncached_prompt_tokens_histogram_sum` cache reconciliation
+  to the benchmark harness. Added the canonical 4× TP1 SGLang NVFP4 + DFlash2
+  (`flashinfer_cutlass`) Compose stack (`deploy/qwen4_35b_a3b`) and updated
+  node06's shared Ramjet deployment (`deploy/qwen38_glm53_kev`) to serve
+  2× TP2 `glm-5.3-flash` alongside 4× TP1 `qwen4-35b-a3b`.
 - The machine view's token history now counts only generation requests
   (chat, messages, responses, completions, systemone). Pass-through calls
   (`endpoint="other"`: model listings, tokenization) and the `states` and

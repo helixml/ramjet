@@ -1,0 +1,145 @@
+# Canonical source: helixml/ramjet/deploy/qwen4_35b_a3b/docker-compose.yaml
+#
+# Independently managed node06 TP1 replicas for Qwen4-35B-A3B on RTX PRO 6000
+# Blackwell (SM120): four single-GPU SGLang engines (GPUs 0-3, NUMA node 0)
+# running NVFP4 weights with DFlash2 block-8 speculative decoding, GPU-resident
+# Per-Layer N-gram Embeddings (--no-ple-offload-embedding), and the
+# flashinfer_cutlass MoE runner.
+#
+# The shared Ramjet load balancer is deliberately absent (same topology pattern
+# as deploy/glm53_flash_sm120/docker-compose.yaml): any one Qwen4 replica can
+# be recreated through this file while its peers — and co-resident GLM-5.3-Flash
+# TP2 replicas on GPUs 4-7 — keep serving.
+#
+# Qualified on node06 (2026-12-04):
+#   * SGLang NVFP4 + DFlash2 + flashinfer_cutlass + GPU PLE (Cell B) beat
+#     Marlin auto by +13..36% decode at c=4..32 and 3.21x on 63K prefill,
+#     beat SGLang FP8 + DFlash2 by +31..43% decode and 2.90x on 63K prefill,
+#     and beat vLLM FP8 + NVFP4 KV + MTP=3 by +22..70% aggregate decode.
+#   * Per-replica footprint: 93.8/97.9 GiB VRAM (4.15 GiB free), 772,480 BF16
+#     KV tokens (3.09M aggregate across 4x TP1), 204 Mamba state slots
+#     (max_running_requests=40), and ~7.1 GiB anonymous host RAM (~28.4 GiB
+#     across 4x TP1).
+#   * Do NOT pass --kv-cache-dtype nvfp4 or fp4_e4m3_block16 with DFlash2 on
+#     this image: DFlash2 pins draft KV to bf16 and qwen_sparse_kv_extraction
+#     rejects float4_e2m1fn_x2.
+name: qwen4_35b_a3b
+
+x-qwen4-engine: &qwen4-engine
+  image: ${SGLANG_IMAGE:-lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd04e75ee99770abeab4203557eccbd}
+  pull_policy: never
+  labels:
+    ai.ramjet.model.repository: ${QWEN4_MODEL_REPOSITORY:-RadixArk/Qwen4-35B-A3B-NVFP4}
+    ai.ramjet.model.revision: ${QWEN4_MODEL_REVISION:-7d83fac3c8f038eebf69d6373e332853fb5001a7}
+    ai.ramjet.draft.repository: ${QWEN4_DRAFT_REPOSITORY:-RadixArk/Qwen4-35B-A3B-Dflash2}
+    ai.ramjet.draft.revision: ${QWEN4_DRAFT_REVISION:-cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7}
+  entrypoint: ["sglang"]
+  restart: unless-stopped
+  init: true
+  ipc: host
+  stop_grace_period: 120s
+  # GPUs 0-3 sit on NUMA node 0; override cpuset to "12-23,36-47" if placing a
+  # replica on GPUs 4-7 (NUMA node 1).
+  cpuset: "0-11,24-35"
+  cap_add:
+    - SYS_NICE
+  ulimits:
+    memlock: -1
+    stack: 67108864
+    nofile: {soft: 1048576, hard: 1048576}
+  environment:
+    CUDA_DEVICE_ORDER: PCI_BUS_ID
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION: "0"
+    TORCHINDUCTOR_CACHE_DIR: /root/.cache/torchinductor
+    TRITON_CACHE_DIR: /root/.cache/triton
+    CUDA_CACHE_PATH: /root/.cache/nv/ComputeCache
+  command:
+    - serve
+    - --model-path=/workspace/model
+    - --served-model-name=${SERVED_MODEL_NAME:-qwen4-35b-a3b}
+    - --host=0.0.0.0
+    - --port=8000
+    - --tp=1
+    - --trust-remote-code
+    - --no-ple-offload-embedding
+    - --moe-runner-backend=${QWEN4_MOE_BACKEND:-flashinfer_cutlass}
+    - --speculative-algorithm=DFLASH
+    - --speculative-draft-model-path=/workspace/draft
+    - --speculative-num-draft-tokens=${DFLASH_DRAFT_TOKENS:-8}
+    # Required on Blackwell: without bf16 here, SGLang auto-enables
+    # fp4_e4m3_block16 KV cache which OOMs (4.35 GiB nibble dequant) during
+    # DFlash2 draft CUDA graph capture.
+    - --speculative-draft-kv-cache-dtype=bf16
+    - --mamba-ssm-dtype=${MAMBA_SSM_DTYPE:-bfloat16}
+    # Bound linear-attention checkpoints per radix path so one long prompt does
+    # not evict sibling sessions' Mamba states (replaces deprecated
+    # --mamba-max-states-per-path).
+    - --hybrid-cache-checkpoints-level=${QWEN4_HYBRID_CHECKPOINTS_LEVEL:-2}
+    - --mem-fraction-static=${MEM_FRACTION_STATIC:-0.85}
+    - --reasoning-parser=qwen4
+    - --tool-call-parser=qwen4
+    - --enable-metrics
+    - --enable-cache-report
+
+services:
+  qwen4-sg-e0:
+    <<: *qwen4-engine
+    container_name: qwen4-sg-e0
+    ports:
+      - "127.0.0.1:8080:8000"
+    volumes:
+      - ${QWEN4_MODEL_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0}:/workspace/model:ro
+      - ${QWEN4_DRAFT_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715}:/workspace/draft:ro
+      - ${QWEN4_CACHE_DIR_E0:-/prod/engine-cache-sglang-qwen4-e0}:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["0"], capabilities: [gpu]}
+
+  qwen4-sg-e1:
+    <<: *qwen4-engine
+    container_name: qwen4-sg-e1
+    ports:
+      - "127.0.0.1:8081:8000"
+    volumes:
+      - ${QWEN4_MODEL_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0}:/workspace/model:ro
+      - ${QWEN4_DRAFT_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715}:/workspace/draft:ro
+      - ${QWEN4_CACHE_DIR_E1:-/prod/engine-cache-sglang-qwen4-e1}:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["1"], capabilities: [gpu]}
+
+  qwen4-sg-e2:
+    <<: *qwen4-engine
+    container_name: qwen4-sg-e2
+    ports:
+      - "127.0.0.1:8082:8000"
+    volumes:
+      - ${QWEN4_MODEL_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0}:/workspace/model:ro
+      - ${QWEN4_DRAFT_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715}:/workspace/draft:ro
+      - ${QWEN4_CACHE_DIR_E2:-/prod/engine-cache-sglang-qwen4-e2}:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["2"], capabilities: [gpu]}
+
+  qwen4-sg-e3:
+    <<: *qwen4-engine
+    container_name: qwen4-sg-e3
+    ports:
+      - "127.0.0.1:8083:8000"
+    volumes:
+      - ${QWEN4_MODEL_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0}:/workspace/model:ro
+      - ${QWEN4_DRAFT_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715}:/workspace/draft:ro
+      - ${QWEN4_CACHE_DIR_E3:-/prod/engine-cache-sglang-qwen4-e3}:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["3"], capabilities: [gpu]}

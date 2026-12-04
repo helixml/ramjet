@@ -1,29 +1,25 @@
-# GLM-5.3 on node06 (the `qwen38_glm53_kev` project)
+# GLM-5.3 + Qwen4 on node06 (the `qwen38_glm53_kev` project)
 
-**Current shape (2026-11-28).** This Compose project owns only Ramjet, in
-front of four stock GLM-5.3-Flash TP2 replicas on all eight GPUs
-(`glm53sm120-b`/`-c` on GPUs 4-7, `glm53sm120-d`/`-e` on GPUs 0-3).
-`RJ_MODEL_ALIASES` keeps `glm-5.3-flash-uncensored` as an alias of the stock
-pool, so clients still naming it are served the stock model.
+**Current shape (2026-12-04).** This Compose project owns only Ramjet, in
+front of two stock GLM-5.3-Flash TP2 replicas on GPUs 4-7 (`glm53sm120-b`/`-c`)
+and four Qwen4-35B-A3B TP1 replicas on GPUs 0-3 (`qwen4-sg-e0`..`e3`, managed
+by `deploy/qwen4_35b_a3b/docker-compose.yaml`). `glm53sm120-d`/`-e` are stopped
+(not removed) so rolling back to 4× TP2 GLM-5.3 takes only stopping Qwen4,
+starting `d`/`e`, and restoring the 4-upstream lists. `RJ_MODEL_ALIASES` keeps
+`glm-5.3-flash-uncensored` as an alias of the stock GLM pool.
 The `qwen3.8-flash-next` alias was removed on 2026-11-10; requests for that
 model get `404`.
 
-From 2026-10-29 to 2026-11-28 GPUs 0-3 ran the uncensored GLM TP4 replica
-(`glm53-unc-fp8`, `deploy/glm53_unc_fp8`) as a third upstream and d/e were
-stopped. That container is stopped, not removed; switching back means
-stopping `glm53sm120-d`/`-e`, starting `glm53-unc-fp8`, and restoring the
-three-upstream lists with no alias.
-
 Long-conversation placement is on (`RJ_ROUTE_LONG_SESSION_TOKENS=100000`,
-capacity 500000 per replica, matching the engines' `--max-total-tokens`).
+capacities `500000` per GLM replica and `772480` per Qwen4 TP1 replica).
 A conversation of at least 100k tokens is moved off a replica whose modelled
 long residents would overflow its KV pool, and the prefix-index blocks of a
 conversation the model evicts stop attracting traffic. Watch
 `ramjet_route_long_session_total{outcome}` and
 `ramjet_route_long_session_resident_tokens`; roll back with
 `RJ_ROUTE_LONG_SESSION_TOKENS=0`. Kev-small was
-removed on 2026-10-07 and the Qwen engine no longer serves here; the history
-below describes the original four-upstream rollout.
+removed on 2026-10-07; the history below describes the original four-upstream
+rollout.
 
 ## API authentication lives in Ramjet
 

@@ -1,5 +1,76 @@
 # node06 experiment journal
 
+## 2026-12-04 — Qwen4-35B-A3B serving matrix and 2× TP1 Ramjet prefix-locality qualification
+
+Stopped one GLM-5.3-Flash TP2 replica (`glm53sm120-e`, GPUs 2–3) under
+`/run/lock/ramjet-node06-deployment.lock` while keeping `glm53sm120-{b,c,d}`
+(GPUs 0–1, 4–7) and production `ds4-loadbalancer` (`:8006/:8007`) untouched.
+Every GPU cell ran under `bench/node06_gpu_guard.py` with native engine counter
+reconciliation (`Response == LB == Engines`, 0-token spread in Cell F).
+
+**Pinned artifacts on `node06`:**
+- SGLang image: `lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd04e75ee99770abeab4203557eccbd` (`lmsysorg/sglang:qwen4`)
+- vLLM image: `vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286` (`vllm/vllm-openai:qwen4`)
+- NVFP4 target: `/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0` (rev `7d83fac3c8f038eebf69d6373e332853fb5001a7`)
+- DFlash2 draft: `/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715` (rev `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`)
+- FP8 target: `/prod/models/Qwen/Qwen4-35B-A3B-FP8-4d35041fcd01` (rev `4d35041fcd017a5608bd83bb65388757919d029c`)
+
+### Single-GPU TP=1 matrix (GPU 2, RTX PRO 6000 Blackwell 96 GB, GPU PLE)
+
+All decode cells used `codebench.py` (`max_tokens=512`, `temperature=0`,
+`reasoning_effort=off` on SGLang / `none` on vLLM). Prefill cells used
+[bench/qwen4_probe.py](bench/qwen4_probe.py) at 15.8K and 63.3K prompt tokens.
+
+| Cell | Engine / Config | Free VRAM | KV Pool (tok) | c=1 (stream / agg) | c=4 agg | c=8 agg | c=16 agg | c=32 agg | 63.3K cold → warm |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **A** | SGLang NVFP4 + DFlash2 (Marlin auto, BF16 KV, `0.88`) | 0.25 GiB | 843,776 | **303.9** / 275.5 | 814.1 | 1,130.7 | 1,654.4 | 2,279.6 | 8.65s (7.3K/s) → 0.092s |
+| **B (winner)** | SGLang NVFP4 + DFlash2 (`flashinfer_cutlass`, BF16 KV, `0.85`) | **3.5–4.1 GiB** | **772,480** | 265.1 / 248.5 | **932.8** | 1,281.6 | **2,243.6** | **2,878.2** | **2.69s (23.5K/s)** → 0.108s |
+| **C** | SGLang NVFP4 + NEXTN MTP=3 (`flashinfer_cutlass`, FP4 KV, `0.85`) | 8.47 GiB | 2,911,360 | 218.1 / 211.9 | 655.0 | **1,284.5** | 2,047.3 | 2,839.8 | 2.86s (22.1K/s) → 0.086s |
+| **D** | SGLang FP8 + DFlash2 (auto MoE, BF16 KV, `0.85`) | 6.45 GiB | 494,784 | 249.2 / 217.6 | 710.6 | 1,157.2 | 1,712.5 | 2,007.9 | 7.81s (8.1K/s) → 0.130s |
+| **E** | vLLM FP8 + GPU PLE + NVFP4 KV + MTP=3 (`0.85`) | 18.7 GiB | 1,988,051 | 202.9 / 199.9 | 550.0 | 832.8 | 1,540.2 | 2,369.3 | **2.43s (26.0K/s)** → **0.071s** |
+
+Key engine findings:
+- **Cell B is the clear production winner.** Switching from default Marlin to
+  `--moe-runner-backend flashinfer_cutlass` accelerates 63.3K cold prefill
+  **3.21×** (`8.65s → 2.69s`), boosts `c=16` decode **+35.6%** (`1,654 → 2,244 tok/s`),
+  and raises `c=32` decode **+26.3%** (`2,280 → 2,878 tok/s`) with 3.5–4.1 GiB
+  free VRAM and ~7.1 GiB anonymous host RSS per TP1 replica.
+- **Mandatory SM120 DFlash2 flag:** `--speculative-draft-kv-cache-dtype bf16`
+  is required on Blackwell; without it SGLang auto-selects `fp4_e4m3_block16` KV
+  cache and OOMs (`4.35 GiB` nibble dequant) during DFlash2 CUDA graph capture.
+- **SGLang flag update:** Replaced deprecated `--mamba-max-states-per-path 2`
+  with `--hybrid-cache-checkpoints-level 2`.
+- **vLLM caveats (Cell E):** Trails Cell B by 22–70% in decode (`c=1..32`),
+  rejects `reasoning_effort="off"` and `"medium"` with HTTP 400 (requires
+  `"none"`), and reports `cached_tokens=0` in JSON responses despite caching
+  internally (`2.43s → 0.071s`).
+
+### Cell F — 2× TP1 Qwen4 (Cell B on GPUs 2–3) behind `ramjet:qwen4-canary` (`:8096/:8097`)
+
+**Multi-session prefix locality (`cachebench.py`, ~30.4K tokens/prompt, 3-way 0-spread reconciled):**
+
+| Workload (working set) | Policy | Reuse-wave hit % | Reuse cold misses | TTFT p50 | Warm TTFT p95 | Wall | Effective tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 4 apps (121K, 24 reqs, c=4) | `load` | 79.84% | 4 | 1,275 ms | 6,159 ms | 26.01s | 28,099 |
+| 4 apps (121K, 24 reqs, c=4) | **`prefix`** | **99.80%** | **0** | **128 ms (9.9×)** | **135 ms (45.6×)** | **5.13s** | **142,512 (5.07×)** |
+| 8 apps (243K, 48 reqs, c=4) | `load` | 79.84% | 8 | 132 ms | 287 ms | 15.17s | 96,338 |
+| 8 apps (243K, 48 reqs, c=4) | **`prefix`** | **99.80%** | **0** | **129 ms** | **134 ms (2.1×)** | **10.13s** | **144,298 (1.50×)** |
+| 32 apps (972K > 772K 1-GPU pool, 128 reqs, c=8) | `load` | 63.45% | 35 | 1,310 ms | 1,363 ms | 49.60s | 78,481 |
+| 32 apps (972K > 772K 1-GPU pool, 128 reqs, c=8) | **`prefix`** | **99.85%** | **0** | **139 ms (9.42×)** | **180 ms (7.58×)** | **26.46s** | **147,103 (1.87×)** |
+
+At 32 apps (972K working set), the aggregate working set exceeds a single GPU's
+772K KV pool; prefix-blind `load` routing replicates prompts across both GPUs
+and suffers LRU thrashing (63.45% reuse hit, 35 cold misses), whereas Ramjet
+`prefix` routing shards sessions cleanly (64/64 split) to achieve **99.85%**
+reuse-wave hit rate (74.90% overall vs 75.0% theoretical maximum) and **9.42×**
+lower p50 TTFT.
+
+**2× TP1 aggregate decode scaling through Ramjet (`codebench.py`, 512 tok, `temp=0`, exact 50/50 split):**
+- `c=8`: **1,656.1 agg tok/s** (224.0/stream, 4.47 ms TPOT)
+- `c=16`: **2,807.6 agg tok/s** (222.2/stream, 4.50 ms TPOT)
+- `c=32`: **4,519.6 agg tok/s** (148.7/stream, 6.73 ms TPOT — **2.01×** linear scaling vs 1× TP1 `c=16`)
+- `c=64`: **5,192.8 agg tok/s** (85.8/stream, 11.7 ms TPOT — projecting **~9,000–10,400 agg tok/s** on 4× TP1)
+
 ## 2026-11-29 — Four-replica GLM-5.3-Flash TP2: 350 W GPU power cap (eliminates thermal throttling) and HiCache removal (−35.5 GiB Shmem, 0 B swap)
 
 **Trigger.** Roofline audit against `sybil-solutions/inference-optimisation-skill`

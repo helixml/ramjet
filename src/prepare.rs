@@ -389,12 +389,13 @@ fn tokenization_body(endpoint: Endpoint, object: Map<String, Value>) -> Option<V
             }
             // An explicit effort implies thinking, unless the caller already
             // set either thinking switch (an explicit `thinking: false` must
-            // stay off). `none` is not translated into `enable_thinking:
-            // false`: whether a model can disable thinking, and what `none`
-            // means to it, is the model profile's decision, and a synthesized
-            // switch would let an unsupported effort pass its validation.
+            // stay off). `none` and `off` are not translated into
+            // `enable_thinking: false`: whether a model can disable thinking,
+            // and what those levels mean to it, is the model profile's
+            // decision, and a synthesized switch would let an unsupported
+            // effort pass its validation or contradict `reasoning_effort: off`.
             if let Some(effort) = request.get("reasoning_effort").and_then(Value::as_str)
-                && effort != "none"
+                && !matches!(effort, "none" | "off")
                 && !template_kwargs.contains_key("enable_thinking")
                 && !template_kwargs.contains_key("thinking")
             {
@@ -944,5 +945,23 @@ mod tests {
         let mut args = template_args(&payload);
         assert!(qwen().apply_reasoning(&mut args).is_err());
         assert!(crate::model::request_class(qwen(), &payload).is_err());
+    }
+
+    #[test]
+    fn tokenizer_payload_does_not_turn_effort_off_into_a_thinking_switch() {
+        let payload = tokenizer_payload(
+            br#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"}"#,
+        );
+        let args = payload["chat_template_kwargs"].as_object().unwrap();
+        assert_eq!(args["reasoning_effort"], "off");
+        assert!(!args.contains_key("enable_thinking"));
+        let qwen4 = crate::model::profile_for("qwen4-35b-a3b").unwrap();
+        let mut args = template_args(&payload);
+        qwen4.apply_reasoning(&mut args).unwrap();
+        assert_eq!(args["reasoning_effort"], "off");
+        assert_eq!(
+            crate::model::request_class(qwen4, &payload).unwrap(),
+            "thinking_disabled"
+        );
     }
 }

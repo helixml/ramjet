@@ -137,7 +137,18 @@ pub(crate) fn sanitize_object(
     let valid_effort = object.get("reasoning_effort").is_none_or(|effort| {
         matches!(
             effort.as_str(),
-            Some("auto" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+            Some(
+                "auto"
+                    | "off"
+                    | "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+            )
         )
     });
     if !valid_effort {
@@ -275,7 +286,7 @@ mod tests {
     #[test]
     fn drops_only_unsupported_reasoning_effort() {
         for effort in [
-            "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+            "auto", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ] {
             let body = format!(r#"{{"messages":[],"reasoning_effort":"{effort}"}}"#);
             let value: Value =

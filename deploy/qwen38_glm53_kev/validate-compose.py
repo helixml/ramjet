@@ -88,13 +88,15 @@ def validate(document: dict) -> None:
     environment = lb.get("environment", {})
     expected = {
         "RJ_UPSTREAM": "http://glm53sm120-b:8000,http://glm53sm120-c:8000,"
-        "http://glm53sm120-d:8000,http://glm53sm120-e:8000",
-        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,glm-5.3-flash,glm-5.3-flash,glm-5.3-flash",
-        "RJ_UPSTREAM_APIS": "openai,openai,openai,openai",
+        "http://qwen4-sg-e0:8000,http://qwen4-sg-e1:8000,"
+        "http://qwen4-sg-e2:8000,http://qwen4-sg-e3:8000",
+        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,glm-5.3-flash,"
+        "qwen4-35b-a3b,qwen4-35b-a3b,qwen4-35b-a3b,qwen4-35b-a3b",
+        "RJ_UPSTREAM_APIS": "openai,openai,openai,openai,openai,openai",
         "RJ_MODEL_ALIASES": "glm-5.3-flash-uncensored=glm-5.3-flash",
         "RJ_ROUTE_AFFINITY_BASIS": "relative",
         "RJ_UPSTREAM_RANK_PROBE": "all",
-        "RJ_MACHINEVIEW_UPSTREAM_GPUS": "4,5;6,7;0,1;2,3",
+        "RJ_MACHINEVIEW_UPSTREAM_GPUS": "4,5;6,7;0;1;2;3",
     }
     for key, value in expected.items():
         if environment.get(key) != value:
@@ -147,9 +149,16 @@ def validate(document: dict) -> None:
         fail("Ramjet GPU access must be exactly the nvidia utility capability")
     if set(lb.get("networks", {})) != {
         "glm-engine",
+        "qwen4-engine",
         "kev-engine",
     }:
         fail("Ramjet external network set drift")
+    qwen4_network = document.get("networks", {}).get("qwen4-engine", {})
+    if (
+        qwen4_network.get("external") is not True
+        or qwen4_network.get("name") != "qwen4_35b_a3b_default"
+    ):
+        fail("Qwen4 network must be the fixed external qwen4_35b_a3b_default network")
     kev_network = document.get("networks", {}).get("kev-engine", {})
     if (
         kev_network.get("external") is not True

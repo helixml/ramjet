@@ -70,13 +70,48 @@ def metric_value(body, name, required_labels=None):
     return sum(selected)
 
 
-def fetch(url, timeout=10):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
-        body = response.read().decode("utf-8", "replace")
-    return {
+def _sglang_cached_prompt_tokens(body, prompt_tokens):
+    cached = metric_value(body, "sglang:cached_tokens_total")
+    # SGLang creates per-source series only on the first positive
+    # cache hit. An exported but empty counter family starts at zero.
+    if cached is None and re.search(
+        r"^# TYPE sglang:cached_tokens_total counter$", body, re.MULTILINE
+    ):
+        cached = 0.0
+    if cached is None and prompt_tokens is not None:
+        uncached = metric_value(body, "sglang:uncached_prompt_tokens_histogram_sum")
+        if uncached is not None:
+            cached = max(0.0, prompt_tokens - uncached)
+    return cached
+
+
+def parse_metrics(body):
+    result = {
         key: metric_value(body, name)
         for key, name in {**COUNTERS, **GAUGES}.items()
     }
+    if result["prompt_tokens"] is None:
+        sglang_prompt = metric_value(body, "sglang:prompt_tokens_total")
+        if sglang_prompt is not None:
+            result["prompt_tokens"] = sglang_prompt
+            sglang_cached = _sglang_cached_prompt_tokens(body, sglang_prompt)
+            if sglang_cached is not None:
+                result["cached_prompt_tokens"] = sglang_cached
+                result["prefix_queries"] = sglang_prompt
+                result["prefix_hits"] = sglang_cached
+    if result["running"] is None:
+        result["running"] = metric_value(body, "sglang:num_running_reqs")
+    if result["waiting"] is None:
+        result["waiting"] = metric_value(body, "sglang:num_queue_reqs")
+    if result["kv_cache_usage"] is None:
+        result["kv_cache_usage"] = metric_value(body, "sglang:token_usage")
+    return result
+
+
+def fetch(url, timeout=10):
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        body = response.read().decode("utf-8", "replace")
+    return parse_metrics(body)
 
 
 def position_values(body, name=SPEC_POSITION_COUNTER):
@@ -119,12 +154,17 @@ def workload_values(body):
         generation_tokens = metric_value(body, generation_name)
         finished_requests = metric_value(body, requests_name)
         if generation_tokens is not None and finished_requests is not None:
+            prompt_tokens = metric_value(body, prompt_name)
+            if backend == "sglang":
+                cached = _sglang_cached_prompt_tokens(body, prompt_tokens)
+            else:
+                cached = metric_value(body, cached_prompt_name)
             return {
                 "backend": backend,
                 "generation_tokens": generation_tokens,
                 "finished_requests": finished_requests,
-                "prompt_tokens": metric_value(body, prompt_name),
-                "cached_prompt_tokens": metric_value(body, cached_prompt_name),
+                "prompt_tokens": prompt_tokens,
+                "cached_prompt_tokens": cached,
             }
     return {
         "backend": None,
