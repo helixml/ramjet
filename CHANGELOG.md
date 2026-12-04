@@ -3,8 +3,8 @@
 ## 0.11.1 — 2026-12-04
 
 - Qwen4-35B-A3B serving support. Added the `qwen4-35b-a3b` multimodal model
-  profile, allowed Qwen4 `reasoning_effort="off"` (and `"ultra"`) in the
-  request sanitizer without stripping or synthesizing `enable_thinking: true`,
+  profile, allowed Qwen4 `reasoning_effort="off"` in the request sanitizer
+  without stripping or synthesizing `enable_thinking: true`,
   and added SGLang `uncached_prompt_tokens_histogram_sum` cache reconciliation
   to the benchmark harness. Added the canonical 4× TP1 SGLang NVFP4 + DFlash2
   (`flashinfer_cutlass`) Compose stack (`deploy/qwen4_35b_a3b`) and updated
