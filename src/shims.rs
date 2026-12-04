@@ -137,18 +137,7 @@ pub(crate) fn sanitize_object(
     let valid_effort = object.get("reasoning_effort").is_none_or(|effort| {
         matches!(
             effort.as_str(),
-            Some(
-                "auto"
-                    | "off"
-                    | "none"
-                    | "minimal"
-                    | "low"
-                    | "medium"
-                    | "high"
-                    | "xhigh"
-                    | "max"
-                    | "ultra"
-            )
+            Some("auto" | "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
         )
     });
     if !valid_effort {
@@ -286,7 +275,7 @@ mod tests {
     #[test]
     fn drops_only_unsupported_reasoning_effort() {
         for effort in [
-            "auto", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            "auto", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
         ] {
             let body = format!(r#"{{"messages":[],"reasoning_effort":"{effort}"}}"#);
             let value: Value =
@@ -295,10 +284,13 @@ mod tests {
             assert_eq!(value["reasoning_effort"], effort);
         }
 
-        let body = br#"{"messages":[],"reasoning_effort":"invalid"}"#;
-        let value: Value =
-            serde_json::from_slice(&sanitize_request(Endpoint::Chat, body, 100_000)).unwrap();
-        assert!(value.get("reasoning_effort").is_none());
+        for effort in ["invalid", "ultra"] {
+            let body = format!(r#"{{"messages":[],"reasoning_effort":"{effort}"}}"#);
+            let value: Value =
+                serde_json::from_slice(&sanitize_request(Endpoint::Chat, body.as_bytes(), 100_000))
+                    .unwrap();
+            assert!(value.get("reasoning_effort").is_none());
+        }
     }
 
     #[test]
