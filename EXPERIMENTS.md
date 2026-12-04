@@ -9,7 +9,7 @@ Every GPU cell ran under `bench/node06_gpu_guard.py` with native engine counter
 reconciliation (`Response == LB == Engines`, 0-token spread in Cell F).
 
 **Pinned artifacts on `node06`:**
-- SGLang image: `lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd04e75ee99770abeab4203557eccbd` (`lmsysorg/sglang:qwen4`)
+- SGLang image: `lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd` (`lmsysorg/sglang:qwen4`)
 - vLLM image: `vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286` (`vllm/vllm-openai:qwen4`)
 - NVFP4 target: `/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0` (rev `7d83fac3c8f038eebf69d6373e332853fb5001a7`)
 - DFlash2 draft: `/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715` (rev `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`)
