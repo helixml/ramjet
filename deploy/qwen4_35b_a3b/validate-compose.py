@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Fail-closed semantic validation for the node06 Qwen4-35B-A3B 4x TP1 stack."""
+"""Fail-closed semantic validation for the node06 Qwen4-35B-A3B 2x TP1 stack.
+
+qwen4-sg-e2/e3 were stopped on 2026-12-04 so GPUs 2-3 could host two
+Zero-Cool-Mini TP1 replicas (deploy/zero_cool_mini); this validator now pins
+the reduced two-replica shape."""
 
 from __future__ import annotations
 
@@ -31,16 +35,6 @@ EXPECTED_ENGINES = {
         "port": "8081",
         "devices": ["1"],
         "cache": "/prod/engine-cache-sglang-qwen4-e1",
-    },
-    "qwen4-sg-e2": {
-        "port": "8082",
-        "devices": ["2"],
-        "cache": "/prod/engine-cache-sglang-qwen4-e2",
-    },
-    "qwen4-sg-e3": {
-        "port": "8083",
-        "devices": ["3"],
-        "cache": "/prod/engine-cache-sglang-qwen4-e3",
     },
 }
 REQUIRED_FLAGS = {
@@ -83,7 +77,7 @@ def validate(config: dict) -> None:
         fail("unexpected Compose project name")
     services = config.get("services", {})
     if set(services) != set(EXPECTED_ENGINES):
-        fail("the file must define exactly the four reviewed TP1 Qwen4 replicas")
+        fail("the file must define exactly the two reviewed TP1 Qwen4 replicas")
 
     seen_devices: set[str] = set()
     seen_caches: set[str] = set()

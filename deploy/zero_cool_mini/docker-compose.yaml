@@ -1,0 +1,105 @@
+# Canonical source: helixml/ramjet/deploy/zero_cool_mini/docker-compose.yaml
+#
+# node06 TP1 replicas for Blackfrost-Research/Zero-Cool-Mini (Inkling-2-Mini
+# loop-transformer derivative; native NVFP4/MXFP8 + BF16, ~20.2 GiB) on RTX
+# PRO 6000 Blackwell (SM120): two single-GPU SGLang engines on GPUs 2-3 (NUMA
+# node 0), the GPUs freed by stopping qwen4-sg-e2/e3 on 2026-12-04.
+# GLM-5.3-Flash TP2 replicas on GPUs 4-7 are untouched.
+#
+# Serving recipe follows the model card's single-GPU/local-Blackwell DSPARK
+# recipe (lmsysorg/sglang:inkling-2-mini, FA4 + DSPARK, EP == TP == 1,
+# --speculative-num-draft-tokens 8, SGLANG_OPT_* optimization flags). The
+# publisher validated it on B300; SM120 compatibility was proven by boot and
+# smoke on node06 (EXPERIMENTS.md 2026-12-04). If DSPARK or FA4 fails on
+# SM120, drop --speculative-algorithm / --attention-backend first and record
+# the result before changing anything else.
+#
+# The shared Ramjet load balancer is absent from this file (same pattern as
+# deploy/qwen4_35b_a3b): either replica can be recreated through this file
+# while its peer keeps serving.
+
+name: zero_cool_mini
+
+x-zc-engine: &zc-engine
+  image: ${SGLANG_IMAGE:-lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de}
+  pull_policy: never
+  labels:
+    ai.ramjet.model.repository: Blackfrost-Research/Zero-Cool-Mini
+    ai.ramjet.model.revision: 0cf85ede3361856865c7cdde3da89a01adb52970
+  entrypoint: ["python3", "-m", "sglang.launch_server"]
+  restart: unless-stopped
+  init: true
+  ipc: host
+  stop_grace_period: 120s
+  # GPUs 2-3 sit on NUMA node 0.
+  cpuset: "0-11,24-35"
+  cap_add:
+    - SYS_NICE
+  ulimits:
+    memlock: -1
+    stack: 67108864
+    nofile: {soft: 1048576, hard: 1048576}
+  environment:
+    CUDA_DEVICE_ORDER: PCI_BUS_ID
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    TORCHINDUCTOR_CACHE_DIR: /root/.cache/torchinductor
+    TRITON_CACHE_DIR: /root/.cache/triton
+    CUDA_CACHE_PATH: /root/.cache/nv/ComputeCache
+    # Model-card single-GPU DSPARK optimization flags.
+    SGLANG_DISABLE_CUDNN_CHECK: "1"
+    SGLANG_OPT_INKLING2_VERIFY_REL_BIAS_KERNEL: "1"
+    SGLANG_OPT_DSV41_DSPARK_MID_FOLD: "1"
+    SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE: "1"
+    SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS: "1"
+  command:
+    - --model-path=/workspace/model
+    - --served-model-name=${SERVED_MODEL_NAME:-zero-cool-mini}
+    - --host=0.0.0.0
+    - --port=8000
+    - --tp=1
+    - --ep=1
+    - --trust-remote-code
+    - --attention-backend=fa4
+    - --bf16-gemm-backend=torch
+    - --dtype=bfloat16
+    - --page-size=128
+    - --speculative-algorithm=DSPARK
+    - --speculative-num-draft-tokens=8
+    - --context-length=262144
+    - --max-running-requests=64
+    - --mem-fraction-static=0.85
+    - --grammar-backend=xgrammar
+    - --enable-multimodal
+    - --reasoning-parser=inkling
+    - --tool-call-parser=inkling2
+    - --enable-metrics
+
+services:
+  zero-cool-mini-a:
+    <<: *zc-engine
+    container_name: zero-cool-mini-a
+    ports:
+      - "127.0.0.1:8084:8000"
+    volumes:
+      - ${ZERO_COOL_MODEL_DIR:-/prod/models/Blackfrost-Research/Zero-Cool-Mini-0cf85ede3361}:/workspace/model:ro
+      - ${ZERO_COOL_CACHE_DIR_A:-/prod/engine-cache-sglang-zero-cool-a}:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["2"], capabilities: [gpu]}
+
+  zero-cool-mini-b:
+    <<: *zc-engine
+    container_name: zero-cool-mini-b
+    ports:
+      - "127.0.0.1:8085:8000"
+    volumes:
+      - ${ZERO_COOL_MODEL_DIR:-/prod/models/Blackfrost-Research/Zero-Cool-Mini-0cf85ede3361}:/workspace/model:ro
+      - ${ZERO_COOL_CACHE_DIR_B:-/prod/engine-cache-sglang-zero-cool-b}:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["3"], capabilities: [gpu]}

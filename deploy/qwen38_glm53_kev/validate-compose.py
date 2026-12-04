@@ -89,9 +89,9 @@ def validate(document: dict) -> None:
     expected = {
         "RJ_UPSTREAM": "http://glm53sm120-b:8000,http://glm53sm120-c:8000,"
         "http://qwen4-sg-e0:8000,http://qwen4-sg-e1:8000,"
-        "http://qwen4-sg-e2:8000,http://qwen4-sg-e3:8000",
+        "http://zero-cool-mini-a:8000,http://zero-cool-mini-b:8000",
         "RJ_UPSTREAM_MODELS": "glm-5.3-flash,glm-5.3-flash,"
-        "qwen4-35b-a3b,qwen4-35b-a3b,qwen4-35b-a3b,qwen4-35b-a3b",
+        "qwen4-35b-a3b,qwen4-35b-a3b,zero-cool-mini,zero-cool-mini",
         "RJ_UPSTREAM_APIS": "openai,openai,openai,openai,openai,openai",
         "RJ_MODEL_ALIASES": "glm-5.3-flash-uncensored=glm-5.3-flash",
         "RJ_ROUTE_AFFINITY_BASIS": "relative",
@@ -150,9 +150,16 @@ def validate(document: dict) -> None:
     if set(lb.get("networks", {})) != {
         "glm-engine",
         "qwen4-engine",
+        "zero-cool-engine",
         "kev-engine",
     }:
         fail("Ramjet external network set drift")
+    zero_cool_network = document.get("networks", {}).get("zero-cool-engine", {})
+    if (
+        zero_cool_network.get("external") is not True
+        or zero_cool_network.get("name") != "zero_cool_mini_default"
+    ):
+        fail("Zero-Cool network must be the fixed external zero_cool_mini_default network")
     qwen4_network = document.get("networks", {}).get("qwen4-engine", {})
     if (
         qwen4_network.get("external") is not True

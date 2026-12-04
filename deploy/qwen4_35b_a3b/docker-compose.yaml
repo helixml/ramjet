@@ -1,10 +1,15 @@
 # Canonical source: helixml/ramjet/deploy/qwen4_35b_a3b/docker-compose.yaml
 #
 # Independently managed node06 TP1 replicas for Qwen4-35B-A3B on RTX PRO 6000
-# Blackwell (SM120): four single-GPU SGLang engines (GPUs 0-3, NUMA node 0)
+# Blackwell (SM120): two single-GPU SGLang engines (GPUs 0-1, NUMA node 0)
 # running NVFP4 weights with DFlash2 block-8 speculative decoding, GPU-resident
 # Per-Layer N-gram Embeddings (--no-ple-offload-embedding), and the
 # flashinfer_cutlass MoE runner.
+#
+# qwen4-sg-e2/e3 (GPUs 2-3) were stopped on 2026-12-04 to make room for two
+# Zero-Cool-Mini TP1 replicas (deploy/zero_cool_mini). To restore them, re-add
+# the service blocks from git history and `docker compose up -d qwen4-sg-e2
+# qwen4-sg-e3`; the stopped containers keep their config until then.
 #
 # The shared Ramjet load balancer is deliberately absent (same topology pattern
 # as deploy/glm53_flash_sm120/docker-compose.yaml): any one Qwen4 replica can
@@ -114,33 +119,3 @@ services:
         reservations:
           devices:
             - {driver: nvidia, device_ids: ["1"], capabilities: [gpu]}
-
-  qwen4-sg-e2:
-    <<: *qwen4-engine
-    container_name: qwen4-sg-e2
-    ports:
-      - "127.0.0.1:8082:8000"
-    volumes:
-      - ${QWEN4_MODEL_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0}:/workspace/model:ro
-      - ${QWEN4_DRAFT_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715}:/workspace/draft:ro
-      - ${QWEN4_CACHE_DIR_E2:-/prod/engine-cache-sglang-qwen4-e2}:/root/.cache
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - {driver: nvidia, device_ids: ["2"], capabilities: [gpu]}
-
-  qwen4-sg-e3:
-    <<: *qwen4-engine
-    container_name: qwen4-sg-e3
-    ports:
-      - "127.0.0.1:8083:8000"
-    volumes:
-      - ${QWEN4_MODEL_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0}:/workspace/model:ro
-      - ${QWEN4_DRAFT_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715}:/workspace/draft:ro
-      - ${QWEN4_CACHE_DIR_E3:-/prod/engine-cache-sglang-qwen4-e3}:/root/.cache
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - {driver: nvidia, device_ids: ["3"], capabilities: [gpu]}

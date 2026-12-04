@@ -13161,3 +13161,141 @@ sole uncensored upstream; the vestigial `kev-engine` LB attachment and
 `ramjet_kev_systemone` network can be cleaned at the next LB recreate.
 Rollback: restore the `.bak-20261007` files, `docker compose up -d` kev-small
 needs its `KEV_IMAGE` re-supplied from the protected env.
+
+## 2026-12-04 — Zero-Cool-Mini 2x TP1 deployed on GPUs 2-3; Qwen4 reduced to two replicas
+
+Operator-directed topology change. `qwen4-sg-e2/e3` were stopped (containers
+kept, not removed) so GPUs 2-3 could host two single-GPU SGLang replicas of
+`Blackfrost-Research/Zero-Cool-Mini` (revision
+`0cf85ede3361856865c7cdde3da89a01adb52970`; Inkling-2-Mini loop-transformer
+derivative, native NVFP4/MXFP8 + BF16, 19.5 GiB shard + 0.6 GiB MTP — both
+SHA-256-verified against the repo's `weights.sha256` after download).
+GLM-5.3-Flash TP2 replicas on GPUs 4-7 were untouched; final topology is
+4 GPUs GLM + 2 GPUs Qwen4 (e0/e1) + 2 GPUs Zero-Cool (a/b).
+
+Image preflight (GPU-free, before any GPU assignment): the pinned
+`lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`
+compiles for `sm_120` (torch 2.14.1+cu130) and carries the inkling2 model
+family including `inkling2_mtp`; flashinfer 0.7.4. The publisher validated the
+DSPARK recipe only on B300, so SM120 compatibility was proven by boot, not
+assumed.
+
+Serving recipe follows the model card's single-GPU/local-Blackwell recipe:
+`--tp=1 --ep=1 --attention-backend=fa4 --bf16-gemm-backend=torch
+--page-size=128 --speculative-algorithm=DSPARK --speculative-num-draft-tokens=8
+--mem-fraction-static=0.85 --max-running-requests=64 --context-length=262144
+--reasoning-parser=inkling --tool-call-parser=inkling2` plus the five
+`SGLANG_OPT_*` env flags. DSPARK + FA4 booted and captured graphs cleanly on
+SM120; no fallback flags were needed.
+
+Wall times: 19.6 GB weight download ~12 min; per-replica boot ~300-360 s to
+ready (weights mmap + prefill/verify/draft graph capture, ~164 s prefill
+capture). Per-replica KV pool: A `max_total_num_tokens=994,816`, B `994,944`
+(~12.7 GB free after graphs). One operational note: the first replica-A boot
+OOM'd because the qwen4 stop had failed (the already-pushed slimmed compose no
+longer defined e2/e3, so `docker compose stop` could not name them); the
+restart policy re-booted it once the GPUs were freed via plain `docker stop`,
+which succeeded. Stop engines by name with plain `docker stop` when the
+canonical file no longer lists them.
+
+LB: `deploy/qwen38_glm53_kev/docker-compose.yaml` swapped upstreams
+`qwen4-sg-e2/e3` → `zero-cool-mini-a/b` (model label `zero-cool-mini`),
+added the external `zero_cool_mini_default` network, set the two
+`RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS` slots to the measured pools
+(994816, 994944), and bound the LB API on the Tailscale interface
+(`100.89.187.17:8006`) alongside the existing metrics binding. Rendered diff
+against the pre-change config showed exactly those deltas and nothing else.
+Recreated under `/run/lock/ramjet-node06-deployment.lock` (~4 s, engines
+untouched); all six upstreams report `ramjet_upstream_up 1` and warmup-ready.
+
+Verification: direct smoke on both replicas and two authenticated
+`zero-cool-mini` chat completions through the LB (reasoning channel separated
+correctly by the inkling parser; routed to upstream index 4) and from the
+development machine over Tailscale. Metrics: **no throughput/TTFT/cache cells
+were run for this deployment** — it is a serving-topology change, and the
+publisher's B300 benchmark numbers are not transferable to SM120; record
+SM120 numbers here when the first cell is run.
+
+Client wiring: the operator's OpenCode picks the model up as
+`ramjet-node06/zero-cool-mini` through the existing provider
+(`https://node06.lukemarsden.net/v1`), with low/high/max `reasoningEffort`
+variants mapped to the card's effort knob. Helix-side advertising is
+independent (pricing-controlled) and was not changed.
+
+Rollback: stop both zero-cool replicas (`docker stop zero-cool-mini-a
+zero-cool-mini-b`), restore
+`docker-compose.yaml.bak-20261204T124000Z-pre-zero-cool` in
+`/home/luke/inference/qwen38_glm53_kev/`, recreate the LB under the lock, and
+restore `qwen4-sg-e2/e3` from the qwen4 compose git history
+(`docker compose up -d qwen4-sg-e2 qwen4-sg-e3`). Note the policy caveat from
+the model card: its operator release gates (`R1-FALSE-REFUSAL-443-v1`,
+`R1-REDLINE-HOLDOUT-9-v1`) have not been run on this checkpoint.
+
+## 2026-12-04 — Zero-Cool-Mini deployed on node06 (2x TP1 SGLang, GPUs 2-3); Qwen4 reduced to two replicas
+
+Operator-directed topology change: `Blackfrost-Research/Zero-Cool-Mini`
+(revision `0cf85ede3361856865c7cdde3da89a01adb52970`, Inkling-2-Mini
+loop-transformer derivative, native NVFP4/MXFP8 + BF16, ~20.2 GiB) now serves
+as two single-GPU SGLang TP1 replicas on GPUs 2-3 (`zero-cool-mini-a/b`,
+loopback :8084/:8085). GLM-5.3-Flash TP2 replicas on GPUs 4-7 are untouched;
+`qwen4-sg-e2/e3` were stopped (not removed) to free GPUs 2-3, leaving two
+Qwen4 TP1 replicas on GPUs 0-1.
+
+Image preflight (GPU-free): `lmsysorg/sglang:inkling-2-mini`
+(`@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`)
+compiles for `sm_120` (torch 2.14.1+cu130, arch list includes sm_120), carries
+the full inkling2 model family (`inkling2.py`, `inkling2_mtp.py`,
+`inkling2_vision.py`) and flashinfer 0.7.4. The publisher validated the
+recipe on B300 only; SM120 was proven by the boots below. Serving recipe
+follows the model card's single-GPU/local-Blackwell DSPARK recipe (FA4 +
+DSPARK, EP == TP == 1, draft-8, `SGLANG_OPT_*` flags). DSPARK MTP draft
+weights are bundled in the checkpoint and the draft graphs captured cleanly.
+
+Weights: 19 GB, 13 files, downloaded from HF at revision `0cf85ede3361` in
+~11m49s to `/prod/models/Blackfrost-Research/Zero-Cool-Mini-0cf85ede3361`;
+both shards verified against the repo's `weights.sha256` (OK).
+
+Boot evidence (per replica, model load + CUDA graphs): replica A fired up
+after ~300s of monitored wait, replica B after ~360s; graph capture breakdown
+on A: prefill full 164.1s (+7.94 GB), target verify 89.3s, draft verify 17.3s;
+steady per-replica footprint ~85 GiB VRAM with 12.66 GiB free. KV pools:
+A `max_total_num_tokens=994,816`, B `994,944` (context_len 262,144,
+`max_running_requests=64`). One incident: replica A's first boot OOM'd during
+weight load because the qwen4 `docker compose stop e2/e3` failed ("no such
+service" — the slimmed compose had already been synced to the box, so the
+services were stopped with plain `docker stop` instead); the restart policy
+brought the container back once GPU 2 freed and it loaded cleanly.
+
+LB update (`qwen38_glm53_kev`): upstream list swaps `qwen4-sg-e2/e3` for the
+two Zero-Cool replicas (`RJ_UPSTREAM_MODELS` gains `zero-cool-mini` twice),
+long-session capacities gain 994816/994944, a `zero-cool-engine` external
+network (`zero_cool_mini_default`) was attached, and the LB **API now also
+binds `100.89.187.17:8006`** (Tailscale) so remote clients reach it directly;
+Ramjet stays the token authority (`RJ_API_TOKENS_MODE=on`). Rendered-config
+diff against the pre-change baseline contained exactly those deltas and
+nothing else. Recreated under `/run/lock/ramjet-node06-deployment.lock`;
+warmup-enforce admitted all 6 upstreams (`ramjet_upstream_up` = 1 x6,
+`healthy_replicas: 6`).
+
+Verification: direct smoke on each replica (reasoning parser `inkling`
+separates `reasoning_content` correctly), an authenticated `zero-cool-mini`
+chat completion through the LB routed to upstream index 4
+(`x-ramjet-upstream: 4`), and the same through the Tailscale-bound API from
+the development host returned 200. opencode now lists
+`ramjet-node06/zero-cool-mini` (added to the existing provider, with
+reasoningEffort variants low/high/max).
+
+**Not measured**: throughput, TTFT, and cache-hit shares for the new
+replicas — this was a bring-up, not a benchmark cell; run `cachebench.py` /
+`engine_matrix.sh` against `127.0.0.1:8084/8085` before relying on the
+replicas for anything latency- or capacity-sensitive. Caveat carried from the
+model card: this is a private-preview checkpoint whose operator release gates
+(`R1-FALSE-REFUSAL-443-v1`, `R1-REDLINE-HOLDOUT-9-v1`) have **not been run**,
+and it is a red-team specialist — treat fitness-for-serving as a policy
+decision, not settled by this deployment.
+
+Rollback: stop both `zero-cool-mini` replicas, re-add `qwen4-sg-e2/e3` from
+the qwen4 compose git history (`docker compose up -d qwen4-sg-e2 qwen4-sg-e3`),
+restore `docker-compose.yaml.bak-20261204T124000Z-pre-zero-cool` in
+`/home/luke/inference/qwen38_glm53_kev/`, and recreate the LB under the lock.
+The stopped e2/e3 containers keep their full config and warm nothing.
