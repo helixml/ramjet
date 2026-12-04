@@ -52,8 +52,8 @@ class QwenGlmKevDeployTests(unittest.TestCase):
             ("RJ_ROUTE_LONG_PROMPT_BYTES", "600k"),
             ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", None),
             ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,lane"),
-            ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,-,-,-"),
-            ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,-,-,-,lane"),
+            ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,-,-,-,-,-"),
+            ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,-,-,-,-,-,lane"),
         ):
             changed = copy.deepcopy(self.document)
             environment = changed["services"]["ds4-loadbalancer"]["environment"]
@@ -72,7 +72,10 @@ class QwenGlmKevDeployTests(unittest.TestCase):
     def test_long_session_placement_is_on_with_the_engine_kv_pool(self):
         environment = self.document["services"]["ds4-loadbalancer"]["environment"]
         self.assertEqual(environment["RJ_ROUTE_LONG_SESSION_TOKENS"], "100000")
-        self.assertEqual(environment["RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS"], "500000")
+        self.assertEqual(
+            environment["RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS"],
+            "500000,500000,772480,772480,772480,772480",
+        )
         for key, value in (
             ("RJ_ROUTE_LONG_SESSION_TOKENS", None),
             ("RJ_ROUTE_LONG_SESSION_TOKENS", "100k"),

@@ -45,7 +45,7 @@ REQUIRED_METADATA = (
     "gpu_count",
 )
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
-REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "max", "xhigh")
+REASONING_EFFORTS = ("off", "none", "minimal", "low", "medium", "high", "max", "xhigh")
 
 
 class CorpusError(ValueError):

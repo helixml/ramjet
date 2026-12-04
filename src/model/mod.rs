@@ -15,6 +15,7 @@
 
 mod deepseek_v4;
 mod qwen3;
+mod qwen4;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -109,6 +110,7 @@ pub static PROFILES: &[&dyn ModelProfile] = &[
     &qwen3::QWEN38_27B,
     &qwen3::QWEN38_FLASH_NEXT,
     &qwen3::QWEN38_2_4T_A95B,
+    &qwen4::QWEN4_35B_A3B,
 ];
 
 /// Resolves a profile label to its implementation.

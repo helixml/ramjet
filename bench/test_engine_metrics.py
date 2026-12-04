@@ -7,6 +7,7 @@ from engine_metrics import (
     cache_usage,
     delta,
     metric_value,
+    parse_metrics,
     position_values,
     speculative_delta,
     workload_delta,
@@ -50,6 +51,36 @@ sglang:cached_tokens_total{cache_source="device"} 4096
                 "cached_prompt_tokens": 4096,
             },
         )
+
+    def test_workload_values_derives_sglang_cached_tokens_from_uncached_histogram(self):
+        body = (
+            "# TYPE sglang:cached_tokens_total counter\n"
+            "sglang:generation_tokens_total 64\n"
+            "sglang:num_requests_total 2\n"
+            "sglang:prompt_tokens_total 10000\n"
+            "sglang:uncached_prompt_tokens_histogram_sum 2500\n"
+            "sglang:num_running_reqs 3\n"
+            "sglang:num_queue_reqs 1\n"
+            "sglang:token_usage 0.42\n"
+        )
+        self.assertEqual(workload_values(body)["cached_prompt_tokens"], 7500.0)
+        parsed = parse_metrics(body)
+        self.assertEqual(parsed["prompt_tokens"], 10000.0)
+        self.assertEqual(parsed["cached_prompt_tokens"], 7500.0)
+        self.assertEqual(parsed["prefix_queries"], 10000.0)
+        self.assertEqual(parsed["prefix_hits"], 7500.0)
+        self.assertEqual(parsed["running"], 3.0)
+        self.assertEqual(parsed["waiting"], 1.0)
+        self.assertEqual(parsed["kv_cache_usage"], 0.42)
+
+    def test_empty_sglang_cache_counter_family_has_zero_value(self):
+        body = (
+            "sglang:generation_tokens_total 10\n"
+            "sglang:num_requests_total 1\n"
+            "sglang:prompt_tokens_total 500\n"
+            "# TYPE sglang:cached_tokens_total counter\n"
+        )
+        self.assertEqual(workload_values(body)["cached_prompt_tokens"], 0.0)
 
     def test_workload_delta_reconciles_sglang_and_rejects_contamination(self):
         before = {"backend": "sglang", "generation_tokens": 100, "finished_requests": 4}
