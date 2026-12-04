@@ -26,7 +26,7 @@
 name: qwen4_35b_a3b
 
 x-qwen4-engine: &qwen4-engine
-  image: ${SGLANG_IMAGE:-lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd04e75ee99770abeab4203557eccbd}
+  image: ${SGLANG_IMAGE:-lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd}
   pull_policy: never
   labels:
     ai.ramjet.model.repository: ${QWEN4_MODEL_REPOSITORY:-RadixArk/Qwen4-35B-A3B-NVFP4}

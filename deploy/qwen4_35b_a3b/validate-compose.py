@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -13,8 +14,9 @@ ROOT = pathlib.Path(__file__).resolve().parent
 COMPOSE = ROOT / "docker-compose.yaml"
 EXPECTED_IMAGE = (
     "lmsysorg/sglang@sha256:"
-    "a574b8c4d271459718a64f9dacd5ba373fcd04e75ee99770abeab4203557eccbd"
+    "a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd"
 )
+SHA256_IMAGE_RE = re.compile(r"^.+@sha256:[0-9a-f]{64}$")
 EXPECTED_MODEL_REPO = "RadixArk/Qwen4-35B-A3B-NVFP4"
 EXPECTED_MODEL_REV = "7d83fac3c8f038eebf69d6373e332853fb5001a7"
 EXPECTED_DRAFT_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
@@ -85,9 +87,12 @@ def validate(config: dict) -> None:
 
     seen_devices: set[str] = set()
     seen_caches: set[str] = set()
+    if not SHA256_IMAGE_RE.fullmatch(EXPECTED_IMAGE):
+        fail("EXPECTED_IMAGE must carry a valid 64-hex sha256 digest")
     for name, expected in EXPECTED_ENGINES.items():
         service = services[name]
-        if service.get("image") != EXPECTED_IMAGE:
+        image = service.get("image") or ""
+        if not SHA256_IMAGE_RE.fullmatch(image) or image != EXPECTED_IMAGE:
             fail(f"{name} image is not the reviewed immutable digest")
         if service.get("pull_policy") != "never":
             fail(f"{name} must use pull_policy: never")

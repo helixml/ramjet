@@ -4,7 +4,7 @@ Canonical single-file engine stack: [`docker-compose.yaml`](./docker-compose.yam
 
 ## Qualified Configuration (2026-12-04)
 
-- **Runtime image:** `lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd04e75ee99770abeab4203557eccbd` (`lmsysorg/sglang:qwen4`)
+- **Runtime image:** `lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd` (`lmsysorg/sglang:qwen4`)
 - **Target checkpoint:** `RadixArk/Qwen4-35B-A3B-NVFP4` at immutable revision `7d83fac3c8f038eebf69d6373e332853fb5001a7` (`/prod/models/RadixArk/Qwen4-35B-A3B-NVFP4-7d83fac3c8f0`)
 - **Draft checkpoint:** `RadixArk/Qwen4-35B-A3B-Dflash2` at immutable revision `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` (`/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715`)
 - **Per-replica footprint (TP=1, RTX PRO 6000 Blackwell 96 GB):**
