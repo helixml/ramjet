@@ -51,9 +51,11 @@ DEPLOYMENTS = {
     "domyn_edge_4090": "vllm",
     "nanbeige43_33b": "vllm",
     "qwen4_35b_a3b": "sglang",
+    "cyber_frost_35b": "sglang",
+    "zero_cool_mini": "sglang",
     # qwen38_glm53_kev owns only Ramjet since Kev-small was removed on
-    # 2026-10-07; its GLM and Qwen4 engines are registered under
-    # glm53_flash_sm120 and qwen4_35b_a3b.
+    # 2026-10-07; its GLM, Qwen4, and Cyber-Frost engines are registered under
+    # glm53_flash_sm120, qwen4_35b_a3b, and cyber_frost_35b.
 }
 
 EXPECTED_MARKER = {

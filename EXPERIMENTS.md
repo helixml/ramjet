@@ -13322,3 +13322,71 @@ single-stream rate is ~3× lower than the card's B300 TP1 decode
 (519–570 tok/s single-stream at TP=4/EP=4; 5,611 aggregate), consistent with
 RTX PRO 6000 GDDR7 bandwidth vs B300 HBM for a memory-bound 5.4B-active MoE;
 the pair peaks at ~2.7k agg tok/s at c64 on this box.
+
+## 2026-12-04 — Cyber-Frost-35B-NVFP4 2x TP1 deployed on GPUs 2-3 (replacing Zero-Cool-Mini)
+
+Operator-directed topology change: replaced `Blackfrost-Research/Zero-Cool-Mini`
+on GPUs 2-3 with two single-GPU SGLang TP1 replicas of
+`Blackfrost-AI/Cyber-Frost-35B-NVFP4` (revision
+`a7a2126a2034453f2ed5df620443c546ef0d7d55`; Qwen4-35B-A3B DWM + Zero-Gemini
+`xhigh` Cyber-Heal derivative, ~46.9 GB across 11 shards). `zero-cool-mini-a/b`
+were stopped (not removed) for fast rollback; `qwen4-sg-e0/e1` (GPUs 0-1) and
+`glm53sm120-b/c` (GPUs 4-7) were untouched. Final topology: 4 GPUs GLM-5.3-Flash
++ 2 GPUs Qwen4-35B-A3B + 2 GPUs Cyber-Frost-35B.
+
+Weights & SGLang compatibility:
+- Downloaded 11 safetensors shards + tokenizer/config files to
+  `/prod/models/Blackfrost-AI/Cyber-Frost-35B-NVFP4-a7a2126a2034` (excluding
+  `ASSETS/`, `DWM_RECIPE/`, `evidence/`, `deployment-kit/`); all shards and
+  metadata verified OK against `SHA256SUMS`.
+- Two lossless SGLang `modelopt_mixed` compatibility repairs were required on
+  the local checkpoint (0 tensor payload bytes altered):
+  1. Generated `hf_quant_config.json` from `config.json`'s `quantization_config`
+     (100% schema parity with `RadixArk/Qwen4-35B-A3B-NVFP4`: 248 `exclude_modules`,
+     NVFP4 `gs=16` routed experts + FP8 PLE) because `sglang`'s `weight_utils.py`
+     looks up `hf_quant_config.json` for `modelopt_mixed`.
+  2. Patched `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale`
+     shape in `model-00001-of-00011.safetensors` JSON header from `[]` to `[1]`
+     (verified by full 124,267-tensor header diff against
+     `RadixArk/Qwen4-35B-A3B-NVFP4` as the sole discrepancy).
+
+Serving & boot evidence:
+- Image & recipe mirror `deploy/qwen4_35b_a3b` (`Cell B`): pinned
+  `lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd`,
+  NVFP4 + `flashinfer_cutlass` + GPU PLE (`--no-ple-offload-embedding`) +
+  `RadixArk/Qwen4-35B-A3B-Dflash2` (`--speculative-draft-kv-cache-dtype=bf16`) +
+  `--hybrid-cache-checkpoints-level=2`, dedicated caches seeded from `qwen4-e0`
+  (`/prod/engine-cache-sglang-cyber-frost-{a,b}`), loopback `:8086/:8087`,
+  served model name `cyber-frost-35b` (`deploy/cyber_frost_35b/docker-compose.yaml`).
+- Canary-first rollout: stopped `zero-cool-mini-a` (GPU 2), booted
+  `cyber-frost-35b-a` (~3 min; weight load 128.05 s / 42.51 GB, DFlash2 1.14 s /
+  1.25 GB, `max_total_num_tokens=779,328`, `context_len=1,048,576`,
+  `max_running_requests=42`, `available_gpu_mem=3.65 GB`, 94,347 / 97,887 MiB
+  VRAM). Direct smoke passed for `reasoning_effort` `off`/`high`/`xhigh`
+  (`232.3 tok/s` single-stream at `off`, `spec_accept_length=2.55`), `qwen4`
+  reasoning separation, and typed tool calling.
+- Then stopped `zero-cool-mini-b` (GPU 3) and booted `cyber-frost-35b-b` (227 s,
+  identical `max_total_num_tokens=779,328`, 3.65 GB free VRAM, direct smoke ok).
+
+LB & client wiring:
+- Updated `deploy/qwen38_glm53_kev/docker-compose.yaml` (backed up to
+  `docker-compose.yaml.bak-20261204T161600Z-pre-cyber-frost` on node06) to swap
+  `zero-cool-mini-a/b` → `cyber-frost-35b-a/b`, model `cyber-frost-35b`,
+  external network `cyber_frost_35b_default`, and measured capacities
+  `779328,779328`. Rendered diff verified zero unintended drift; recreated only
+  `ds4-loadbalancer` under `/run/lock/ramjet-node06-deployment.lock` with
+  `-p qwen_alias_release_20261003t081601z`.
+- All 6 upstreams report `ramjet_upstream_up 1` and `warmup_ready: true`;
+  authenticated `cyber-frost-35b` completions succeeded via both
+  `127.0.0.1:8006` and Tailscale `100.89.187.17:8006` (reasoning channel
+  separated). Updated `~/.config/opencode/opencode.jsonc` (backup
+  `opencode.jsonc.before-cyber-frost-20261204`) to expose
+  `ramjet-node06/cyber-frost-35b` with `off`/`low`/`high`/`xhigh` variants and
+  `779328` context limit.
+- Note: **no full multi-concurrency throughput/cache sweep was run yet** — only
+  bring-up and single-stream smoke verification.
+- Rollback: stop `cyber-frost-35b-a/b`, `docker start zero-cool-mini-a zero-cool-mini-b`,
+  restore `docker-compose.yaml.bak-20261204T161600Z-pre-cyber-frost` in
+  `/home/luke/inference/qwen38_glm53_kev/`, and recreate `ds4-loadbalancer`
+  under `/run/lock/ramjet-node06-deployment.lock`.
+

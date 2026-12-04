@@ -74,6 +74,7 @@ x-zc-engine: &zc-engine
     - --reasoning-parser=inkling
     - --tool-call-parser=inkling2
     - --enable-metrics
+    - --enable-cache-report
 
 services:
   zero-cool-mini-a:

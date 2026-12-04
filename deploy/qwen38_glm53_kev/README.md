@@ -1,17 +1,21 @@
 # GLM-5.3 + Qwen4 on node06 (the `qwen38_glm53_kev` project)
 
 **Current shape (2026-12-04).** This Compose project owns only Ramjet, in
-front of two stock GLM-5.3-Flash TP2 replicas on GPUs 4-7 (`glm53sm120-b`/`-c`)
-and four Qwen4-35B-A3B TP1 replicas on GPUs 0-3 (`qwen4-sg-e0`..`e3`, managed
-by `deploy/qwen4_35b_a3b/docker-compose.yaml`). `glm53sm120-d`/`-e` are stopped
-(not removed) so rolling back to 4× TP2 GLM-5.3 takes only stopping Qwen4,
-starting `d`/`e`, and restoring the 4-upstream lists. `RJ_MODEL_ALIASES` keeps
+front of two stock GLM-5.3-Flash TP2 replicas on GPUs 4-7 (`glm53sm120-b`/`-c`),
+two Qwen4-35B-A3B TP1 replicas on GPUs 0-1 (`qwen4-sg-e0`/`e1`, managed by
+`deploy/qwen4_35b_a3b/docker-compose.yaml`), and two Cyber-Frost-35B TP1
+replicas on GPUs 2-3 (`cyber-frost-35b-a`/`b`, managed by
+`deploy/cyber_frost_35b/docker-compose.yaml`; model name `cyber-frost-35b`).
+`zero-cool-mini-a`/`b` and `qwen4-sg-e2`/`e3` are stopped (not removed) so
+either prior GPU 2-3 topology is a quick rollback away; `glm53sm120-d`/`-e`
+are likewise stopped for a 4× TP2 GLM-5.3 rollback. `RJ_MODEL_ALIASES` keeps
 `glm-5.3-flash-uncensored` as an alias of the stock GLM pool.
 The `qwen3.8-flash-next` alias was removed on 2026-11-10; requests for that
 model get `404`.
 
 Long-conversation placement is on (`RJ_ROUTE_LONG_SESSION_TOKENS=100000`,
-capacities `500000` per GLM replica and `772480` per Qwen4 TP1 replica).
+capacities `500000` per GLM replica, `772480` per Qwen4 TP1 replica, and
+`779328` per Cyber-Frost-35B TP1 replica).
 A conversation of at least 100k tokens is moved off a replica whose modelled
 long residents would overflow its KV pool, and the prefix-index blocks of a
 conversation the model evicts stop attracting traffic. Watch

@@ -1,0 +1,105 @@
+# Canonical source: helixml/ramjet/deploy/cyber_frost_35b/docker-compose.yaml
+#
+# node06 TP1 replicas for Blackfrost-AI/Cyber-Frost-35B-NVFP4 (Qwen4-35B-A3B
+# DWM + Zero-Gemini xhigh Cyber-Heal derivative; exact modelopt MIXED_PRECISION
+# NVFP4 + FP8 PLE schema parity with RadixArk/Qwen4-35B-A3B-NVFP4) on RTX PRO
+# 6000 Blackwell (SM120): two single-GPU SGLang engines on GPUs 2-3 (NUMA
+# node 0), replacing Zero-Cool-Mini (stopped, not removed, for rollback).
+# GLM-5.3-Flash TP2 replicas on GPUs 4-7 and Qwen4-35B-A3B TP1 replicas on
+# GPUs 0-1 are untouched.
+#
+# Serving recipe mirrors deploy/qwen4_35b_a3b/docker-compose.yaml (Cell B,
+# qualified 2026-12-04 on node06): SGLang NVFP4 + DFlash2 block-8 speculative
+# decoding, GPU-resident Per-Layer N-gram Embeddings (--no-ple-offload-embedding),
+# and flashinfer_cutlass MoE runner.
+#
+# The shared Ramjet load balancer is absent from this file (same pattern as
+# deploy/qwen4_35b_a3b): either replica can be recreated through this file
+# while its peer keeps serving.
+
+name: cyber_frost_35b
+
+x-cf-engine: &cf-engine
+  image: ${SGLANG_IMAGE:-lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd}
+  pull_policy: never
+  labels:
+    ai.ramjet.model.repository: ${CYBER_FROST_MODEL_REPOSITORY:-Blackfrost-AI/Cyber-Frost-35B-NVFP4}
+    ai.ramjet.model.revision: ${CYBER_FROST_MODEL_REVISION:-a7a2126a2034453f2ed5df620443c546ef0d7d55}
+    ai.ramjet.draft.repository: ${CYBER_FROST_DRAFT_REPOSITORY:-RadixArk/Qwen4-35B-A3B-Dflash2}
+    ai.ramjet.draft.revision: ${CYBER_FROST_DRAFT_REVISION:-cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7}
+  entrypoint: ["sglang"]
+  restart: unless-stopped
+  init: true
+  ipc: host
+  stop_grace_period: 120s
+  # GPUs 2-3 sit on NUMA node 0.
+  cpuset: "0-11,24-35"
+  cap_add:
+    - SYS_NICE
+  ulimits:
+    memlock: -1
+    stack: 67108864
+    nofile: {soft: 1048576, hard: 1048576}
+  environment:
+    CUDA_DEVICE_ORDER: PCI_BUS_ID
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION: "0"
+    TORCHINDUCTOR_CACHE_DIR: /root/.cache/torchinductor
+    TRITON_CACHE_DIR: /root/.cache/triton
+    CUDA_CACHE_PATH: /root/.cache/nv/ComputeCache
+  command:
+    - serve
+    - --model-path=/workspace/model
+    - --served-model-name=${SERVED_MODEL_NAME:-cyber-frost-35b}
+    - --host=0.0.0.0
+    - --port=8000
+    - --tp=1
+    - --trust-remote-code
+    - --no-ple-offload-embedding
+    - --moe-runner-backend=${CYBER_FROST_MOE_BACKEND:-flashinfer_cutlass}
+    - --speculative-algorithm=DFLASH
+    - --speculative-draft-model-path=/workspace/draft
+    - --speculative-num-draft-tokens=${DFLASH_DRAFT_TOKENS:-8}
+    # Required on Blackwell: without bf16 here, SGLang auto-enables
+    # fp4_e4m3_block16 KV cache which OOMs (4.35 GiB nibble dequant) during
+    # DFlash2 draft CUDA graph capture.
+    - --speculative-draft-kv-cache-dtype=bf16
+    - --mamba-ssm-dtype=${MAMBA_SSM_DTYPE:-bfloat16}
+    - --hybrid-cache-checkpoints-level=${CYBER_FROST_HYBRID_CHECKPOINTS_LEVEL:-2}
+    - --mem-fraction-static=${MEM_FRACTION_STATIC:-0.85}
+    - --reasoning-parser=qwen4
+    - --tool-call-parser=qwen4
+    - --enable-metrics
+    - --enable-cache-report
+
+services:
+  cyber-frost-35b-a:
+    <<: *cf-engine
+    container_name: cyber-frost-35b-a
+    ports:
+      - "127.0.0.1:8086:8000"
+    volumes:
+      - ${CYBER_FROST_MODEL_DIR:-/prod/models/Blackfrost-AI/Cyber-Frost-35B-NVFP4-a7a2126a2034}:/workspace/model:ro
+      - ${CYBER_FROST_DRAFT_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715}:/workspace/draft:ro
+      - ${CYBER_FROST_CACHE_DIR_A:-/prod/engine-cache-sglang-cyber-frost-a}:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["2"], capabilities: [gpu]}
+
+  cyber-frost-35b-b:
+    <<: *cf-engine
+    container_name: cyber-frost-35b-b
+    ports:
+      - "127.0.0.1:8087:8000"
+    volumes:
+      - ${CYBER_FROST_MODEL_DIR:-/prod/models/Blackfrost-AI/Cyber-Frost-35B-NVFP4-a7a2126a2034}:/workspace/model:ro
+      - ${CYBER_FROST_DRAFT_DIR:-/prod/models/RadixArk/Qwen4-35B-A3B-Dflash2-cb9d9b218715}:/workspace/draft:ro
+      - ${CYBER_FROST_CACHE_DIR_B:-/prod/engine-cache-sglang-cyber-frost-b}:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["3"], capabilities: [gpu]}

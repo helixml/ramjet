@@ -1,5 +1,9 @@
 # Zero-Cool-Mini TP1 replicas on node06
 
+> **Status (2026-12-04):** Replaced on GPUs 2-3 by `Blackfrost-AI/Cyber-Frost-35B-NVFP4`
+> (`deploy/cyber_frost_35b`). Containers `zero-cool-mini-a` and `zero-cool-mini-b`
+> remain stopped (not removed) on `node06` for fast rollback.
+
 Two single-GPU SGLang replicas of `Blackfrost-Research/Zero-Cool-Mini`
 (revision `0cf85ede3361856865c7cdde3da89a01adb52970`) on RTX PRO 6000
 Blackwell, GPUs 2-3, deployed 2026-12-04 on the GPUs freed by stopping

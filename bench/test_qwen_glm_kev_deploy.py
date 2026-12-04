@@ -74,7 +74,7 @@ class QwenGlmKevDeployTests(unittest.TestCase):
         self.assertEqual(environment["RJ_ROUTE_LONG_SESSION_TOKENS"], "100000")
         self.assertEqual(
             environment["RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS"],
-            "500000,500000,772480,772480,772480,772480",
+            "500000,500000,772480,772480,779328,779328",
         )
         for key, value in (
             ("RJ_ROUTE_LONG_SESSION_TOKENS", None),

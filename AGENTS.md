@@ -1,10 +1,54 @@
 # AGENTS.md — working on ramjet
 
 Guidance for coding agents (and humans) developing and testing ramjet.
-The production deployment is the Qwen3.8-Flash-Next serving stack on
-**node06**; full experiments require GPUs, so they run there, not locally.
-DeepSeek-V4-Flash remains a supported reference deployment and experiment
-surface, but it is not the current node06 production owner.
+The current **node06** production deployment is a multi-model stack behind
+`deploy/qwen38_glm53_kev/docker-compose.yaml` (`GLM-5.3-Flash` 2× TP2 on
+GPUs 4–7, `Qwen4-35B-A3B` 2× TP1 on GPUs 0–1, and `Cyber-Frost-35B-NVFP4`
+2× TP1 on GPUs 2–3); full experiments require GPUs, so they run there, not
+locally. Always inspect live container labels on node06 before assuming a
+topology.
+
+## Always keep `helixml/infra` in sync with the latest configured setup
+
+**Every change to node06's live serving configuration, topology, models,
+ports, LB routing, or monitoring MUST be mirrored into the sibling
+`helixml/infra` repository (`../infra`) before the task is considered done.**
+Do not leave `ramjet` and `infra` out of sync.
+
+Whenever you deploy or change a serving stack on node06:
+
+1. **Validate and sync the canonical Compose mirrors** from `ramjet` into
+   `infra/node06/inference/` (never hand-edit mirrored Compose files, and
+   never copy `.env` or secrets):
+   ```bash
+   deploy/sync-node06-infra.sh ../infra
+   deploy/sync-node06-infra.sh --check ../infra
+   ```
+2. **Update `infra` operational docs and CI** to match the new live setup:
+   - `infra/README.md` (`## Inference`: active topology, GPU assignments,
+     ports, served model IDs, aliases, and directory table).
+   - `infra/docs/node06-coding-clients.md` (current advertised model IDs,
+     context limits, and OpenCode / Qwen Code examples).
+   - `infra/.drone.yml` (validation steps for every active/retained
+     `node06/inference/*` Compose mirror and the current `RJ_UPSTREAM_APIS`
+     count).
+   - `infra/node06/embedding-service/Caddyfile` if Caddy routing or listeners
+     changed.
+3. **Update `infra` monitoring** whenever upstream count or dashboards change:
+   - `infra/clusters/bunker/monitoring/kube-prometheus-stack.yaml`: keep one
+     `engine-native-*` scrape job per configured `RJ_UPSTREAM` index
+     (`0..N-1`; `/metrics/upstream/N` returns `404` beyond the configured
+     upstreams), and run `./scripts/test-prometheus-rules.sh`.
+   - `infra/clusters/bunker/monitoring/grafana-dashboards.yaml`: if you edit
+     `deploy/monitoring/rtx6000pro/`, run
+     `python3 deploy/monitoring/rtx6000pro/sync-dashboards.py ../infra`
+     (inspect the diff first so you never drop panels added independently in
+     `infra`).
+4. **Target `origin/main` in `infra`**, not a stale or unrelated feature
+   branch checked out in `../infra` — if `../infra` is on another branch or
+   dirty, use a clean git worktree from `origin/main`. Commit and push both
+   `ramjet` and `infra` (or open paired PRs) together.
+
 
 ## Local (no GPUs needed)
 
@@ -1571,9 +1615,12 @@ EXPERIMENTS.md — add yours there too):
    throughput, latency, and cache hits for every cell". Update RESULTS.md and
    the README result tables if it changes a headline, and either promote the
    tag in the canonical ramjet Compose (`LB_IMAGE` default) or note why not.
-8. **Mirror a promoted config**: validate the canonical Compose file, run
-   `deploy/dspark_0731/sync-compose.sh ../infra`, and commit the infra
-   mirror. Never hand-edit the infra copy.
+8. **Mirror a promoted config into `helixml/infra`**: validate the canonical
+   Compose files, run `deploy/sync-node06-infra.sh ../infra` (and `--check`),
+   update `infra`'s `README.md`, `docs/node06-coding-clients.md`, `.drone.yml`,
+   and `kube-prometheus-stack.yaml` scrapes as needed (see "Always keep
+   `helixml/infra` in sync with the latest configured setup" above), and commit
+   and push both repos. Never hand-edit the mirrored Compose copies in `infra`.
 9. **Watch after promote**: Grafana `minidynamo-rtx6000pro` for 10-15 min
    (5xx, TTFT p95, upstream split) — rollback is one `LB_IMAGE` flip.
 

@@ -40,16 +40,17 @@ services:
     networks:
       - glm-engine
       - qwen4-engine
-      - zero-cool-engine
+      - cyber-frost-engine
       - kev-engine
     environment:
       # Two stock GLM-5.3-Flash TP2 replicas on GPUs 4-7 (b/c), two Qwen4-35B-A3B
-      # TP1 replicas on GPUs 0-1 (e0/e1), and two Zero-Cool-Mini TP1 replicas on
-      # GPUs 2-3 (a/b) since 2026-12-04. qwen4-sg-e2/e3 were stopped the same
-      # day to free GPUs 2-3; glm53sm120-d/e remain stopped (not removed) for
-      # quick rollback; glm-5.3-flash-uncensored stays aliased to glm-5.3-flash.
-      RJ_UPSTREAM: http://glm53sm120-b:8000,http://glm53sm120-c:8000,http://qwen4-sg-e0:8000,http://qwen4-sg-e1:8000,http://zero-cool-mini-a:8000,http://zero-cool-mini-b:8000
-      RJ_UPSTREAM_MODELS: glm-5.3-flash,glm-5.3-flash,qwen4-35b-a3b,qwen4-35b-a3b,zero-cool-mini,zero-cool-mini
+      # TP1 replicas on GPUs 0-1 (e0/e1), and two Cyber-Frost-35B TP1 replicas on
+      # GPUs 2-3 (a/b) since 2026-12-04 (replacing zero-cool-mini-a/b, which
+      # remain stopped for rollback). qwen4-sg-e2/e3 and glm53sm120-d/e likewise
+      # remain stopped (not removed) for quick rollback; glm-5.3-flash-uncensored
+      # stays aliased to glm-5.3-flash.
+      RJ_UPSTREAM: http://glm53sm120-b:8000,http://glm53sm120-c:8000,http://qwen4-sg-e0:8000,http://qwen4-sg-e1:8000,http://cyber-frost-35b-a:8000,http://cyber-frost-35b-b:8000
+      RJ_UPSTREAM_MODELS: glm-5.3-flash,glm-5.3-flash,qwen4-35b-a3b,qwen4-35b-a3b,cyber-frost-35b,cyber-frost-35b
       RJ_UPSTREAM_APIS: openai,openai,openai,openai,openai,openai
       RJ_MODEL_ALIASES: glm-5.3-flash-uncensored=glm-5.3-flash
       RJ_UPSTREAM_TOKEN: ${VLLM_API_KEY:?set VLLM_API_KEY in protected mode-0600 .env}
@@ -87,12 +88,12 @@ services:
       RJ_ROUTE_LONG_PROMPT_UPSTREAMS: "${RJ_ROUTE_LONG_PROMPT_UPSTREAMS:--,lane,-,-,-,-}"
       # Long-conversation placement (2026-10-26). GLM replicas hold 500k KV
       # tokens each; Qwen4 TP1 replicas hold 772,480 BF16 KV tokens each;
-      # Zero-Cool-Mini TP1 replicas hold the values measured from their boot
-      # logs on 2026-12-04. A conversation of at least 100k tokens moves off a
-      # replica whose modelled residents would overflow its pool.
+      # Cyber-Frost-35B TP1 replicas hold 779,328 BF16 KV tokens each (measured
+      # from boot logs on 2026-12-04). A conversation of at least 100k tokens
+      # moves off a replica whose modelled residents would overflow its pool.
       # Rollback: RJ_ROUTE_LONG_SESSION_TOKENS=0.
       RJ_ROUTE_LONG_SESSION_TOKENS: "${RJ_ROUTE_LONG_SESSION_TOKENS:-100000}"
-      RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS: "${RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS:-500000,500000,772480,772480,994816,994944}"
+      RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS: "${RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS:-500000,500000,772480,772480,779328,779328}"
       RJ_ROUTE_JOURNAL: "true"
       RJ_TOKENIZER_MODE: "off"
       RJ_EXACT_ROUTE_MODE: "off"
@@ -116,9 +117,9 @@ networks:
   qwen4-engine:
     external: true
     name: qwen4_35b_a3b_default
-  zero-cool-engine:
+  cyber-frost-engine:
     external: true
-    name: zero_cool_mini_default
+    name: cyber_frost_35b_default
   kev-engine:
     external: true
     name: ramjet_kev_systemone

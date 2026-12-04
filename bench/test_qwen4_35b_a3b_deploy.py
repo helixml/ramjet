@@ -54,7 +54,7 @@ class Qwen435bDeployTests(unittest.TestCase):
 
     def test_rejects_non_loopback_bind(self):
         changed = copy.deepcopy(self.document)
-        changed["services"]["qwen4-sg-e2"]["ports"][0]["host_ip"] = "0.0.0.0"
+        changed["services"]["qwen4-sg-e1"]["ports"][0]["host_ip"] = "0.0.0.0"
         with self.assertRaises(ValueError):
             self.validator.validate(changed)
 
