@@ -9,7 +9,7 @@
 name: glm53_flash_sm120
 
 x-glm-engine: &glm-engine
-  image: ${SGLANG_IMAGE:-sha256:faec1edf65b6a614b38309d3894da102f2cb41cf06d0e939476c79c21ca88c97}
+  image: ${SGLANG_IMAGE:-sha256:f5a5229487e7d53e13c5164256e2c416a1bac086bf2c48b4bf2f57a227762c1b}
   pull_policy: never
   labels:
     ai.ramjet.model.repository: ${GLM53_MODEL_REPOSITORY:-ormandj/GLM-5.3-Flash-W4A16-NVFP4-K32-Experts-FP8-WO}
@@ -21,6 +21,7 @@ x-glm-engine: &glm-engine
     ai.ramjet.runtime.glm47-parser-sha256: 8ed76f9da2aa782b3e9374d00687186624fd383e98acf9ba0d6ac9759e1425d7
     ai.ramjet.runtime.swiglu-clamp-patch-sha256: b6bf7c99f3094c927100c0c933daa63a80ef9cffab44092f3199e2134dbfc0b9
     ai.ramjet.runtime.pcie-ipc-chunked-patch-sha256: 91c4721f27d34dc153935ca61768fbe34c2256335aa940a25442caf5ab11d71b
+    ai.ramjet.runtime.hicache-file-mamba-tp-patch-sha256: c8f7253ac236912f9f2c00c2812ac4afc0d6115c6e53d9a6d17f43f2771fc7ec
   entrypoint: ["sglang"]
   # Serving replicas must survive a host reboot. A replica stopped on purpose
   # (docker stop, e.g. d/e) stays stopped across reboots under this policy.
@@ -67,6 +68,7 @@ x-glm-engine: &glm-engine
     SGLANG_BCG_RAGGED_SHAPES: "1"
     SGLANG_BCG_RAGGED_MAX_BS: "1"
     SGLANG_BCG_SEPARATE_CAPTURE_SESSIONS: "1"
+    SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR: /var/cache/sglang-hicache
   command:
     - serve
     - --model-path=/models/glm53-flash-w4a16-e4m3-k32
@@ -95,11 +97,20 @@ x-glm-engine: &glm-engine
     # cache, and the 28-slot pool evicts LRU. Without a per-path cap one
     # 310k-token prompt (~51 chunks) evicted every other session's prefix.
     - --mamba-max-states-per-path=${GLM53_MAMBA_MAX_STATES_PER_PATH:-2}
-    # Host HiCache disabled on the 4-replica 125 GiB topology (2026-11-28):
-    # four replicas x 2 ranks pinned ~38.9 GiB of host Shmem, exhausting swap
-    # (8/8 GiB) and swapping out active schedulers (rank_timeout failures)
-    # while contributing only 0.6-1.4% of live cached hits. Four replicas
-    # provide 112 GPU mamba slots and 2M GPU KV tokens directly.
+    # L2 host + L3 NVMe HiCache enabled for the 2-replica (b/c) node06 topology
+    # (2026-12-07). Capping ZFS ARC to 6 GiB leaves ~54 GiB MemAvailable before
+    # HiCache; 7 GiB/rank (~14 GiB/replica, ~28 GiB across b+c) sizes L2 above
+    # the 500k-token GPU KV pool (~539k host tokens) while L3 persists KV,
+    # compressed DSA indexer, and TP-sharded Mamba state onto prod/glm53-hicache
+    # (150 GiB cap per replica, 200 GiB free-space floor, sync=disabled).
+    - --enable-hierarchical-cache
+    - --hicache-size=${GLM53_HICACHE_SIZE:-7}
+    - --hicache-mem-layout=page_first
+    - --hicache-io-backend=kernel
+    - --hicache-write-policy=write_through
+    - --hicache-storage-backend=file
+    - --hicache-storage-prefetch-policy=wait_complete
+    - --hicache-storage-backend-extra-config={"max_size":"150G","eviction_ratio":0.9,"min_free_space":"200G","enable_metadata_cache":true,"metadata_ttl":30}
     - --cuda-graph-backend-prefill=breakable
     - --cuda-graph-bs-prefill
     - "64"
@@ -135,6 +146,7 @@ services:
       - ${MODEL_DIR:-/prod/models/ormandj/GLM-5.3-Flash-W4A16-NVFP4-K32-Experts-FP8-WO-ee0989a944b0}:/models/glm53-flash-w4a16-e4m3-k32:ro
       - ${SGLANG_CACHE_DIR:-/prod/engine-cache-sglang-glm53-sm120-v84-b}:/root/.cache
       - ./glm53-adaptive.json:/etc/glm53-adaptive/adaptive.json:ro
+      - ${GLM53_HICACHE_DIR_B:-/prod/glm53-hicache/b}:/var/cache/sglang-hicache
     deploy:
       resources:
         reservations:
@@ -150,6 +162,7 @@ services:
       - ${MODEL_DIR:-/prod/models/ormandj/GLM-5.3-Flash-W4A16-NVFP4-K32-Experts-FP8-WO-ee0989a944b0}:/models/glm53-flash-w4a16-e4m3-k32:ro
       - ${SGLANG_CACHE_DIR_C:-/prod/engine-cache-sglang-glm53-sm120-v84-c}:/root/.cache
       - ./glm53-adaptive.json:/etc/glm53-adaptive/adaptive.json:ro
+      - ${GLM53_HICACHE_DIR_C:-/prod/glm53-hicache/c}:/var/cache/sglang-hicache
     deploy:
       resources:
         reservations:
@@ -166,6 +179,7 @@ services:
       - ${MODEL_DIR:-/prod/models/ormandj/GLM-5.3-Flash-W4A16-NVFP4-K32-Experts-FP8-WO-ee0989a944b0}:/models/glm53-flash-w4a16-e4m3-k32:ro
       - ${SGLANG_CACHE_DIR_D:-/prod/engine-cache-sglang-glm53-sm120-v84-d}:/root/.cache
       - ./glm53-adaptive.json:/etc/glm53-adaptive/adaptive.json:ro
+      - ${GLM53_HICACHE_DIR_D:-/prod/glm53-hicache/d}:/var/cache/sglang-hicache
     deploy:
       resources:
         reservations:
@@ -182,6 +196,7 @@ services:
       - ${MODEL_DIR:-/prod/models/ormandj/GLM-5.3-Flash-W4A16-NVFP4-K32-Experts-FP8-WO-ee0989a944b0}:/models/glm53-flash-w4a16-e4m3-k32:ro
       - ${SGLANG_CACHE_DIR_E:-/prod/engine-cache-sglang-glm53-sm120-v84-e}:/root/.cache
       - ./glm53-adaptive.json:/etc/glm53-adaptive/adaptive.json:ro
+      - ${GLM53_HICACHE_DIR_E:-/prod/glm53-hicache/e}:/var/cache/sglang-hicache
     deploy:
       resources:
         reservations:

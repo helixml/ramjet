@@ -86,13 +86,15 @@ services:
       # prompt from evicting other sessions, so ordinary routing wins.
       RJ_ROUTE_LONG_PROMPT_BYTES: "${RJ_ROUTE_LONG_PROMPT_BYTES:-0}"
       RJ_ROUTE_LONG_PROMPT_UPSTREAMS: "${RJ_ROUTE_LONG_PROMPT_UPSTREAMS:--,lane,-,-,-,-}"
-      # Long-conversation placement (2026-10-26). GLM replicas hold 500k KV
-      # tokens each; Qwen4 TP1 replicas hold 772,480 BF16 KV tokens each;
-      # Cyber-Frost-35B TP1 replicas hold 779,328 BF16 KV tokens each (measured
-      # from boot logs on 2026-12-04). A conversation of at least 100k tokens
-      # moves off a replica whose modelled residents would overflow its pool.
-      # Rollback: RJ_ROUTE_LONG_SESSION_TOKENS=0.
-      RJ_ROUTE_LONG_SESSION_TOKENS: "${RJ_ROUTE_LONG_SESSION_TOKENS:-100000}"
+      # Long-conversation placement (2026-10-26; lowered to 48k on 2026-12-07).
+      # GLM replicas hold 500k GPU KV tokens each (+ L2/L3 HiCache); Qwen4 TP1
+      # replicas hold 772,480 BF16 KV tokens each; Cyber-Frost-35B TP1 replicas
+      # hold 779,328 BF16 KV tokens each (measured from boot logs on 2026-12-04).
+      # Lowering the threshold from 100k to 48k stops 50-99k conversations from
+      # landing on a replica already holding a ~400k+ resident while keeping
+      # max tracked residents per GLM replica at 500k/48k (~10.4) < MAX_RESIDENTS=16.
+      # Rollback: RJ_ROUTE_LONG_SESSION_TOKENS=100000 (or 0 to disable).
+      RJ_ROUTE_LONG_SESSION_TOKENS: "${RJ_ROUTE_LONG_SESSION_TOKENS:-48000}"
       RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS: "${RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS:-500000,500000,772480,772480,779328,779328}"
       RJ_ROUTE_JOURNAL: "true"
       RJ_TOKENIZER_MODE: "off"

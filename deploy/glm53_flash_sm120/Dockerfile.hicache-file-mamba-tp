@@ -1,0 +1,12 @@
+# Derived from the qualified chunked PCIe IPC serving image (image ID
+# sha256:faec1edf65b6a614b38309d3894da102f2cb41cf06d0e939476c79c21ca88c97).
+# Build only on a host where that tag resolves to that exact ID.
+FROM ramjet/glm53-sm120:pcie-ipc-chunked-r1
+
+COPY patch-hicache-file-mamba-tp.py /tmp/patch-hicache-file-mamba-tp.py
+RUN python3 /tmp/patch-hicache-file-mamba-tp.py \
+    && rm -f /tmp/patch-hicache-file-mamba-tp.py
+
+LABEL org.opencontainers.image.title="SGLang GLM-5.3 SM120 nullable parser + SwiGLU clamp + chunked PCIe IPC + HiCacheFile TP Mamba sharding" \
+      org.opencontainers.image.base.name="ramjet/glm53-sm120:pcie-ipc-chunked-r1" \
+      org.opencontainers.image.source="https://github.com/helixml/ramjet"

@@ -569,7 +569,10 @@ impl LongSessions {
             return Vec::new();
         }
         // Only an engine known to report prefix-cache hits can report a miss.
-        let reported_cached = cached_tokens.filter(|_| state.cache_reported[upstream]);
+        // Once it has reported a positive hit, an omitted cached_tokens field
+        // means zero cached tokens: SGLang omits prompt_tokens_details when
+        // cached_tokens == 0.
+        let reported_cached = state.cache_reported[upstream].then(|| cached_tokens.unwrap_or(0));
         let mut evicted = Vec::new();
         // The conversation now lives here; a copy elsewhere is the LRU's to
         // drop and must not crowd out the replica it left.
@@ -968,6 +971,43 @@ mod tests {
         let evicted = sessions.served(0, &chain(1, 25, 640), Some(320_000), Some(0), at(7));
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].fingerprints, b);
+    }
+
+    #[test]
+    fn omitted_cached_tokens_after_reported_hit_is_a_miss() {
+        let sessions = LongSessions::new(
+            LongSessionConfig {
+                threshold_tokens: 100_000,
+                capacity_tokens: vec![Some(2_000_000); 2],
+                ttl: Duration::from_mins(30),
+            },
+            2,
+            1024,
+        );
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let a = chain(1, 25, 600);
+        let b = chain(2, 25, 600);
+        sessions.served(0, &b, Some(300_000), None, at(0));
+        // Upstream 0 reports a positive hit on A, proving cache telemetry is active.
+        sessions.served(0, &a, Some(300_000), Some(200_000), at(1));
+        // SGLang omits prompt_tokens_details (cached_tokens: None) on a 0-hit miss.
+        let evicted = sessions.served(0, &chain(1, 25, 620), Some(310_000), None, at(2));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].fingerprints, b);
+        assert_eq!(sessions.resident_tokens(), vec![310_000, 0]);
+
+        // Upstream 1 has still never reported a hit, so None there stays non-evicting.
+        let c = chain(3, 25, 600);
+        let d = chain(4, 25, 600);
+        sessions.served(1, &d, Some(300_000), None, at(3));
+        sessions.served(1, &c, Some(300_000), None, at(4));
+        assert!(
+            sessions
+                .served(1, &chain(3, 25, 620), Some(310_000), None, at(5))
+                .is_empty()
+        );
+        assert_eq!(sessions.resident_tokens(), vec![310_000, 610_000]);
     }
 
     #[test]
