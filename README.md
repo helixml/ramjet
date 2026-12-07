@@ -168,7 +168,7 @@ For existing engines, the upstream list is normally the only setting you need:
 ```yaml
 services:
   ramjet:
-    image: ghcr.io/helixml/ramjet:v0.11.2@sha256:18a793c4eb99dcedce9b78c80dbb6dc921e8146f8b9cd5cf7fb924b0889fb68f
+    image: ghcr.io/helixml/ramjet:v0.11.3@sha256:4df4026fd19d4afd1af2daaf9d6156a37953f27dd3404514f93da32658081757
     restart: unless-stopped
     ports:
       - "8000:8000" # OpenAI API + /health

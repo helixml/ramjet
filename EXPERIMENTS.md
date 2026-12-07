@@ -1,5 +1,44 @@
 # node06 experiment journal
 
+## 2026-12-07 — Ramjet `v0.11.3` MachineView L1/L2/L3 Prefix-Cache Telemetry Rollout
+
+**Goal.** Expose live L1 GPU, L2 Host DRAM, and L3 NVMe prefix-cache hit rates
+and window token totals in MachineView's API and web dashboard (`Overview`,
+`Serving`, and per-engine `Topology` cards) without restarting any inference
+engine on `node06`.
+
+**Deployment & verification (`node06`):**
+- Built and verified `3328c0a69fee5862f0423528b1467ac147db3d51` (PR #346, Drone
+  push `#856`): LB image
+  `ghcr.io/helixml/ramjet:rust-3328c0a@sha256:4df4026fd19d4afd1af2daaf9d6156a37953f27dd3404514f93da32658081757`
+  and companion
+  `ghcr.io/helixml/ramjet:companion-rust-3328c0a@sha256:a78312127a0714b03c3d0cf78298c76ef59a3b357cd1434c01b447a620b03542`,
+  both carrying `org.opencontainers.image.version=0.11.3` and
+  `org.opencontainers.image.revision=3328c0a69fee5862f0423528b1467ac147db3d51`.
+- Recreated `ds4-loadbalancer` only (`-p qwen_alias_release_20261003t081601z --no-deps`)
+  under `/run/lock/ramjet-node06-deployment.lock` after verifying rendered
+  Compose diff changed only the `image:` line (backup saved at
+  `/home/luke/inference/qwen38_glm53_kev/docker-compose.yaml.bak-20261207T1258Z-pre-0113`;
+  rollback target:
+  `ghcr.io/helixml/ramjet:rust-b04ad6d@sha256:18a793c4eb99dcedce9b78c80dbb6dc921e8146f8b9cd5cf7fb924b0889fb68f`).
+  Ready in `3.25 s`; all 6 inference engines untouched (GPUs 0–7 at 43–50 °C).
+- Verified `17,275` persisted MachineView samples restored cleanly, `/health`
+  `6/6` healthy (`ramjet_upstream_up=1` across `glm53sm120-b/c`,
+  `qwen4-sg-e0/e1`, `cyber-frost-35b-a/b`), updated UI bundle
+  (`/ui/assets/index-CgqClsAx.js`) serving `Cache hits by tier`, and live
+  `/api/machineview/series?window=5m` populated across all three tiers within
+  ~95 s of startup (`L1 GPU ≈ 3.12M tok`, `L2 Host ≈ 233k tok`,
+  `L3 NVMe ≈ 18.9k tok` on live traffic).
+- Verified synthetic HTTP 200 completions across all 4 served model aliases
+  (`cyber-frost-35b`, `glm-5.3-flash`, `glm-5.3-flash-uncensored`,
+  `qwen4-35b-a3b`) and `108/108` HTTP 200 live + synthetic requests with zero
+  4xx/5xx regressions.
+- Tagged `v0.11.3` on `3328c0a69fee5862f0423528b1467ac147db3d51`, confirmed
+  Drone tag promotion `#857` published identical digests at
+  `ghcr.io/helixml/ramjet:v0.11.3@sha256:4df4026f...` and
+  `ghcr.io/helixml/ramjet:companion-v0.11.3@sha256:a7831212...`, and published
+  GitHub Release `v0.11.3`.
+
 ## 2026-12-07 — GLM-5.3-Flash L2 Host + L3 NVMe HiCache (Compressed DSA + TP-Sharded Mamba)
 
 **Goal.** Reclaim prefix-cache hit rate across concurrent and returning long
