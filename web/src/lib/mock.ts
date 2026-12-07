@@ -39,6 +39,9 @@ function buildSamples(): Sample[] {
     const genTps = load * 1600 + random() * 120
     const promptTps = load * 5200 + burst * 9000 + random() * 300
     const cachedTps = promptTps * (0.55 + random() * 0.25)
+    const l2Tps = burst > 0.15 || random() < 0.18 ? cachedTps * (0.04 + random() * 0.12) : 0
+    const l3Tps = random() < 0.05 ? cachedTps * (0.02 + random() * 0.08) : 0
+    const l1Tps = Math.max(0, cachedTps - l2Tps - l3Tps)
     const gpuBase = load * 78 + random() * 8
     const gpus = Array.from({ length: 8 }, (_, index) => {
       const hot = index === 1 ? 6 : 0 // GPU1 runs hotter than its neighbours
@@ -123,6 +126,9 @@ function buildSamples(): Sample[] {
         stream_tps_p05: 55 - load * 15 + random() * 10,
         cache_hit_pct: 52 + random() * 25,
         cache_hit_source: "response_usage" as const,
+        cache_l1_tps: l1Tps,
+        cache_l2_tps: l2Tps,
+        cache_l3_tps: l3Tps,
         upstreams: UPSTREAMS.map((name, index) => ({
           name,
           up: 1,
@@ -138,6 +144,9 @@ function buildSamples(): Sample[] {
         gen_tps: genTps / 2 + random() * 60,
         prompt_tps: promptTps / 2 + random() * 150,
         prefix_hit_pct: 45 + random() * 35,
+        cache_l1_tps: index === 0 ? l1Tps * 0.55 : l1Tps * 0.45,
+        cache_l2_tps: index === 0 ? 0 : l2Tps,
+        cache_l3_tps: index === 0 ? 0 : l3Tps,
       })),
       energy: {
         gpu_watts: gpuWatts,

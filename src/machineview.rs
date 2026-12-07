@@ -468,6 +468,15 @@ pub struct ServingSample {
     /// are absent; never inferred by the reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_source: Option<CacheHitSource>,
+    /// Fleet-wide cached prompt tokens/sec served from L1 (GPU VRAM / device).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_l1_tps: Option<f64>,
+    /// Fleet-wide cached prompt tokens/sec served from L2 (host DRAM `HiCache`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_l2_tps: Option<f64>,
+    /// Fleet-wide cached prompt tokens/sec served from L3 (`NVMe` / storage `HiCache`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_l3_tps: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstreams: Vec<UpstreamSample>,
 }
@@ -502,6 +511,15 @@ pub struct EngineSample {
     pub gen_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
     pub prefix_hit_pct: Option<f64>,
+    /// Cached prompt tokens/sec served from L1 (GPU VRAM / device).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_l1_tps: Option<f64>,
+    /// Cached prompt tokens/sec served from L2 (host DRAM `HiCache`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_l2_tps: Option<f64>,
+    /// Cached prompt tokens/sec served from L3 (`NVMe` / storage `HiCache`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_l3_tps: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1318,6 +1336,9 @@ fn merge_samples(bucket: &[&Sample]) -> Sample {
                 stream_tps_p05: mean(entries.iter().map(|e| e.stream_tps_p05)),
                 cache_hit_pct: mean(entries.iter().map(|e| e.cache_hit_pct)),
                 cache_hit_source: entries.iter().rev().find_map(|e| e.cache_hit_source),
+                cache_l1_tps: mean(entries.iter().map(|e| e.cache_l1_tps)),
+                cache_l2_tps: mean(entries.iter().map(|e| e.cache_l2_tps)),
+                cache_l3_tps: mean(entries.iter().map(|e| e.cache_l3_tps)),
                 upstreams,
             }
         });
@@ -1338,6 +1359,9 @@ fn merge_samples(bucket: &[&Sample]) -> Sample {
                 gen_tps: mean(matching.iter().map(|e| e.gen_tps)),
                 prompt_tps: mean(matching.iter().map(|e| e.prompt_tps)),
                 prefix_hit_pct: mean(matching.iter().map(|e| e.prefix_hit_pct)),
+                cache_l1_tps: mean(matching.iter().map(|e| e.cache_l1_tps)),
+                cache_l2_tps: mean(matching.iter().map(|e| e.cache_l2_tps)),
+                cache_l3_tps: mean(matching.iter().map(|e| e.cache_l3_tps)),
             }
         })
         .collect();
@@ -1454,11 +1478,90 @@ pub fn build_serving_sample(
         stream_tps_p50,
         stream_tps_p05,
         cache_hit_pct,
-        // The caller fills this in: the engine fallback needs the engine
-        // scrapes, which are not available at this layer.
+        // The caller fills these in from the engine scrapes, which are not
+        // available at this layer.
         cache_hit_source: None,
+        cache_l1_tps: None,
+        cache_l2_tps: None,
+        cache_l3_tps: None,
         upstreams,
     }
+}
+
+/// Cumulative cached prompt tokens broken down by hierarchical cache tier:
+/// L1 (GPU VRAM / `device`), L2 (host DRAM / `host`), and L3 (`NVMe` / `storage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TieredCacheTotals {
+    l1: f64,
+    l2: f64,
+    l3: f64,
+}
+
+/// Reads cumulative L1 / L2 / L3 cached-token totals from an `SGLang` engine scrape.
+///
+/// Prefers `sglang:cached_tokens_total` split by `cache_source` (`device`, `host`,
+/// `storage`). Because `SGLang` lazily creates the `host` and `storage` label series
+/// only after the first hit in those tiers, any absent sibling tier defaults to `0.0`
+/// once at least one recognized `cache_source` series is present — ensuring the
+/// rate tracker baselines all three tiers on scrape 1 and captures the very first
+/// L2 or L3 hit burst.
+///
+/// Falls back to `sglang:prefill_effective_tokens_total` (rank-0 scheduler values,
+/// `mode="device_hit" | "host_hit" | "storage_hit"`) when `cached_tokens_total`
+/// carries no `cache_source` labels. Returns `None` for engines without tiered
+/// cache telemetry (such as vLLM or older `SGLang` releases).
+fn sglang_cache_tier_totals(map: &MetricMap) -> Option<TieredCacheTotals> {
+    let mut totals = TieredCacheTotals::default();
+    let mut observed = false;
+    for (source, value) in metric_by_label(map, "sglang:cached_tokens_total", "cache_source") {
+        match source.as_str() {
+            "device" => {
+                totals.l1 += value;
+                observed = true;
+            }
+            "host" => {
+                totals.l2 += value;
+                observed = true;
+            }
+            "storage" => {
+                totals.l3 += value;
+                observed = true;
+            }
+            _ => {}
+        }
+    }
+    if observed {
+        return Some(totals);
+    }
+
+    let entries = map.get("sglang:prefill_effective_tokens_total")?;
+    for (labels, value) in entries {
+        if !labels
+            .iter()
+            .all(|(key, val)| !matches!(key.as_str(), "tp_rank" | "pp_rank") || val == "0")
+        {
+            continue;
+        }
+        let Some((_, mode)) = labels.iter().find(|(key, _)| key == "mode") else {
+            continue;
+        };
+        match mode.as_str() {
+            "device_hit" => {
+                totals.l1 += *value;
+                observed = true;
+            }
+            "host_hit" => {
+                totals.l2 += *value;
+                observed = true;
+            }
+            "storage_hit" => {
+                totals.l3 += *value;
+                observed = true;
+            }
+            _ => {}
+        }
+    }
+    observed.then_some(totals)
 }
 
 /// One engine's scrape: the published sample plus the raw prefix-cache token
@@ -1521,6 +1624,14 @@ pub fn build_engine_sample(
         }
         _ => None,
     };
+    let (cache_l1_tps, cache_l2_tps, cache_l3_tps) = match sglang_cache_tier_totals(map) {
+        Some(tiers) => (
+            rates.rate(&format!("engine.{endpoint}.cache_l1"), t_ms, tiers.l1),
+            rates.rate(&format!("engine.{endpoint}.cache_l2"), t_ms, tiers.l2),
+            rates.rate(&format!("engine.{endpoint}.cache_l3"), t_ms, tiers.l3),
+        ),
+        None => (None, None, None),
+    };
     let kv_cache_pct = metric_first_of(
         map,
         &["vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"],
@@ -1538,6 +1649,9 @@ pub fn build_engine_sample(
             gen_tps,
             prompt_tps,
             prefix_hit_pct,
+            cache_l1_tps,
+            cache_l2_tps,
+            cache_l3_tps,
         },
         prefix_hits_per_second: hits,
         prefix_queries_per_second: queries,
@@ -1589,6 +1703,27 @@ pub fn apply_engine_cache_fallback(serving: &mut ServingSample, scrapes: &[Engin
         serving.cache_hit_pct = Some(hit_pct);
         serving.cache_hit_source = Some(CacheHitSource::EnginePrefixCache);
     }
+}
+
+/// Sums per-tier cached prompt token rates across all engines that reported
+/// hierarchical cache telemetry (L1 GPU, L2 host DRAM, L3 `NVMe` storage).
+pub fn apply_engine_cache_tiers(serving: &mut ServingSample, scrapes: &[EngineScrape]) {
+    let sum_tier = |extract: fn(&EngineSample) -> Option<f64>| -> Option<f64> {
+        let mut sum = 0.0;
+        let mut observed = false;
+        for scrape in scrapes {
+            if let Some(value) = extract(&scrape.sample)
+                && value.is_finite()
+            {
+                sum += value.max(0.0);
+                observed = true;
+            }
+        }
+        observed.then_some(sum)
+    };
+    serving.cache_l1_tps = sum_tier(|sample| sample.cache_l1_tps);
+    serving.cache_l2_tps = sum_tier(|sample| sample.cache_l2_tps);
+    serving.cache_l3_tps = sum_tier(|sample| sample.cache_l3_tps);
 }
 
 fn finite(value: Option<f64>) -> Option<f64> {
@@ -2213,6 +2348,7 @@ impl Sampler {
             }
         }
         apply_engine_cache_fallback(&mut serving, &scrapes);
+        apply_engine_cache_tiers(&mut serving, &scrapes);
         let engines: Vec<EngineSample> = scrapes.into_iter().map(|scrape| scrape.sample).collect();
 
         let host = host.map(sanitize_host);
@@ -3094,6 +3230,140 @@ mod tests {
         assert_eq!(sample.kv_cache_pct, Some(70.0));
         // Cached tokens win over the uncached histogram: (9100 - 600) / (11000 - 1000).
         assert_eq!(sample.prefix_hit_pct, Some(85.0));
+        assert_eq!(sample.cache_l1_tps, Some(1600.0));
+        assert_eq!(sample.cache_l2_tps, Some(100.0));
+        assert_eq!(sample.cache_l3_tps, Some(0.0));
+    }
+
+    #[test]
+    fn build_engine_sample_captures_lazy_sglang_l2_and_l3_cache_hits() {
+        let mut rates = RateTracker::default();
+        // Scrape 1: SGLang only emits cache_source="device" before any L2/L3 hit occurs.
+        let first = parse_prometheus_text(
+            "sglang:prompt_tokens_total 10000\n\
+             sglang:cached_tokens_total{cache_source=\"device\",model_name=\"glm-5.3-flash\"} 9000\n",
+        );
+        let s1 = build_engine_sample(&first, "http://glm-c:8000", 1_000, &mut rates).sample;
+        assert_eq!(s1.cache_l1_tps, None);
+        assert_eq!(s1.cache_l2_tps, None);
+        assert_eq!(s1.cache_l3_tps, None);
+
+        // Scrape 2 (5s later): first host (L2) and storage (L3) series appear.
+        // Because missing sibling tiers were baselined at 0.0 on scrape 1, the very
+        // first L2 and L3 bursts are captured immediately instead of dropped.
+        let second = parse_prometheus_text(
+            "sglang:prompt_tokens_total 70000\n\
+             sglang:cached_tokens_total{cache_source=\"device\",model_name=\"glm-5.3-flash\"} 19000\n\
+             sglang:cached_tokens_total{cache_source=\"host\",model_name=\"glm-5.3-flash\"} 15000\n\
+             sglang:cached_tokens_total{cache_source=\"storage\",model_name=\"glm-5.3-flash\"} 30000\n",
+        );
+        let s2 = build_engine_sample(&second, "http://glm-c:8000", 6_000, &mut rates).sample;
+        assert_eq!(s2.cache_l1_tps, Some(2000.0));
+        assert_eq!(s2.cache_l2_tps, Some(3000.0));
+        assert_eq!(s2.cache_l3_tps, Some(6000.0));
+    }
+
+    #[test]
+    fn build_engine_sample_falls_back_to_prefill_effective_tokens_for_cache_tiers() {
+        let mut rates = RateTracker::default();
+        let first = parse_prometheus_text(
+            "sglang:prefill_effective_tokens_total{mode=\"device_hit\",dp_rank=\"0\",tp_rank=\"0\",pp_rank=\"0\"} 1000\n\
+             sglang:prefill_effective_tokens_total{mode=\"device_hit\",dp_rank=\"0\",tp_rank=\"1\",pp_rank=\"0\"} 1000\n\
+             sglang:prefill_effective_tokens_total{mode=\"host_hit\",dp_rank=\"0\",tp_rank=\"0\",pp_rank=\"0\"} 200\n\
+             sglang:prefill_effective_tokens_total{mode=\"storage_hit\",dp_rank=\"0\",tp_rank=\"0\",pp_rank=\"0\"} 0\n",
+        );
+        build_engine_sample(&first, "http://glm:8000", 1_000, &mut rates);
+
+        let second = parse_prometheus_text(
+            "sglang:prefill_effective_tokens_total{mode=\"device_hit\",dp_rank=\"0\",tp_rank=\"0\",pp_rank=\"0\"} 6000\n\
+             sglang:prefill_effective_tokens_total{mode=\"device_hit\",dp_rank=\"0\",tp_rank=\"1\",pp_rank=\"0\"} 6000\n\
+             sglang:prefill_effective_tokens_total{mode=\"host_hit\",dp_rank=\"0\",tp_rank=\"0\",pp_rank=\"0\"} 1200\n\
+             sglang:prefill_effective_tokens_total{mode=\"storage_hit\",dp_rank=\"0\",tp_rank=\"0\",pp_rank=\"0\"} 500\n",
+        );
+        let sample = build_engine_sample(&second, "http://glm:8000", 6_000, &mut rates).sample;
+        assert_eq!(sample.cache_l1_tps, Some(1000.0));
+        assert_eq!(sample.cache_l2_tps, Some(200.0));
+        assert_eq!(sample.cache_l3_tps, Some(100.0));
+    }
+
+    #[test]
+    fn apply_engine_cache_tiers_sums_reporting_engines_and_omits_when_absent() {
+        let mut serving = ServingSample::default();
+        let vllm = EngineScrape {
+            sample: EngineSample {
+                endpoint: "http://vllm:8000".to_owned(),
+                ..EngineSample::default()
+            },
+            ..EngineScrape::default()
+        };
+        apply_engine_cache_tiers(&mut serving, std::slice::from_ref(&vllm));
+        assert_eq!(serving.cache_l1_tps, None);
+        assert_eq!(serving.cache_l2_tps, None);
+        assert_eq!(serving.cache_l3_tps, None);
+
+        let sglang_a = EngineScrape {
+            sample: EngineSample {
+                endpoint: "http://glm-b:8000".to_owned(),
+                cache_l1_tps: Some(4_000.0),
+                cache_l2_tps: Some(500.0),
+                cache_l3_tps: Some(0.0),
+                ..EngineSample::default()
+            },
+            ..EngineScrape::default()
+        };
+        let sglang_b = EngineScrape {
+            sample: EngineSample {
+                endpoint: "http://glm-c:8000".to_owned(),
+                cache_l1_tps: Some(6_000.0),
+                cache_l2_tps: Some(100.0),
+                cache_l3_tps: Some(250.0),
+                ..EngineSample::default()
+            },
+            ..EngineScrape::default()
+        };
+        apply_engine_cache_tiers(&mut serving, &[vllm, sglang_a, sglang_b]);
+        assert_eq!(serving.cache_l1_tps, Some(10_000.0));
+        assert_eq!(serving.cache_l2_tps, Some(600.0));
+        assert_eq!(serving.cache_l3_tps, Some(250.0));
+
+        // Downsampling averages rates across buckets so rate * dt preserves totals.
+        let sample_a = Sample {
+            t: 1_000,
+            serving: Some(serving.clone()),
+            engines: vec![EngineSample {
+                endpoint: "http://glm-c:8000".to_owned(),
+                cache_l1_tps: Some(6_000.0),
+                cache_l2_tps: Some(100.0),
+                cache_l3_tps: Some(250.0),
+                ..EngineSample::default()
+            }],
+            ..Sample::default()
+        };
+        let sample_b = Sample {
+            t: 6_000,
+            serving: Some(ServingSample {
+                cache_l1_tps: Some(2_000.0),
+                cache_l2_tps: Some(0.0),
+                cache_l3_tps: Some(50.0),
+                ..ServingSample::default()
+            }),
+            engines: vec![EngineSample {
+                endpoint: "http://glm-c:8000".to_owned(),
+                cache_l1_tps: Some(2_000.0),
+                cache_l2_tps: Some(0.0),
+                cache_l3_tps: Some(50.0),
+                ..EngineSample::default()
+            }],
+            ..Sample::default()
+        };
+        let merged = merge_samples(&[&sample_a, &sample_b]);
+        let merged_serving = merged.serving.expect("merged serving");
+        assert_eq!(merged_serving.cache_l1_tps, Some(6_000.0));
+        assert_eq!(merged_serving.cache_l2_tps, Some(300.0));
+        assert_eq!(merged_serving.cache_l3_tps, Some(150.0));
+        assert_eq!(merged.engines[0].cache_l1_tps, Some(4_000.0));
+        assert_eq!(merged.engines[0].cache_l2_tps, Some(50.0));
+        assert_eq!(merged.engines[0].cache_l3_tps, Some(150.0));
     }
 
     #[test]

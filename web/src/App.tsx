@@ -5,6 +5,7 @@ import { TopBar } from "@/components/TopBar"
 import { RangePicker } from "@/components/RangePicker"
 import { StatTile } from "@/components/StatTile"
 import { ChartCard, type ChartCardProps } from "@/components/ChartCard"
+import { CacheTiersCard } from "@/components/CacheTiersCard"
 import { HeatmapCard, buildScale } from "@/components/Heatmap"
 import { dayGrid, hourGrid, totals } from "@/lib/tokens"
 import { GpuGrid } from "@/components/GpuGrid"
@@ -39,6 +40,10 @@ import { useLiveStream } from "@/hooks/useLiveStream"
 import { sparkline, windowMean, TILE_WINDOW_MS } from "@/lib/sparkline"
 import { rollingAverage, windowLabel } from "@/lib/rolling"
 import { GPU_UTIL_WINDOW_MS, smoothedGpus } from "@/lib/gpus"
+import {
+  summarizeEngineCacheTiers,
+  summarizeFleetCacheTiers,
+} from "@/lib/cacheTiers"
 import {
   fetchUiSession,
   isMockMode,
@@ -76,6 +81,9 @@ function toServingRow(t: number, serving: ServingSample | undefined): Row {
 /** Flattens one stored sample into chart-ready keys. */
 function toRow(sample: Sample): Row {
   const row: Row = toServingRow(sample.t, sample.serving)
+  row.cache_l1 = sample.serving?.cache_l1_tps ?? null
+  row.cache_l2 = sample.serving?.cache_l2_tps ?? null
+  row.cache_l3 = sample.serving?.cache_l3_tps ?? null
   const host = sample.host
   row.cpu = host?.cpu_pct ?? null
   row.mem_used = host?.mem_used_bytes ?? null
@@ -243,6 +251,8 @@ function Dashboard({
   }, [rows, live.frames])
   const latest = summary?.latest ?? live.sample ?? null
   const displayGpus = useMemo(() => smoothedGpus(points, latest), [points, latest])
+  const fleetCacheTiers = useMemo(() => summarizeFleetCacheTiers(points), [points])
+  const engineCacheTiers = useMemo(() => summarizeEngineCacheTiers(points), [points])
 
   // Engine identity is positional and stable: slot 2 for A, 3 for B, …
   // (slot 1 stays the load balancer / aggregate color).
@@ -834,16 +844,28 @@ function Dashboard({
               GPU row rather than taking a tab of its own. */}
           <div
             className={
-              loading || gpuCount > 0
+              loading || gpuCount > 0 || fleetCacheTiers.hasData
                 ? "grid grid-cols-1 gap-3 xl:grid-cols-3"
                 : "grid grid-cols-1 gap-3"
             }
           >
-            {loading || gpuCount > 0 ? (
-              <div className="xl:col-span-2">
-                {/* Fills the row rather than guessing a height, so it ends
-                    level with the two stacked history cards beside it. */}
-                <ChartCard {...gpuUtilCard} height="fill" loading={loading} />
+            {loading || gpuCount > 0 || fleetCacheTiers.hasData ? (
+              <div className="flex flex-col gap-3 xl:col-span-2">
+                {fleetCacheTiers.hasData ? (
+                  <CacheTiersCard
+                    data={rows}
+                    rangeSeconds={rangeSeconds}
+                    summary={fleetCacheTiers}
+                    loading={loading}
+                  />
+                ) : null}
+                {loading || gpuCount > 0 ? (
+                  <div className="min-h-0 flex-1">
+                    {/* Fills the row rather than guessing a height, so it ends
+                        level with the stacked history cards beside it. */}
+                    <ChartCard {...gpuUtilCard} height="fill" loading={loading} />
+                  </div>
+                ) : null}
               </div>
             ) : null}
             {historyCards}
@@ -851,7 +873,20 @@ function Dashboard({
         </>
       ) : null}
 
-      {tab === "serving" ? <ChartGrid cards={servingCards} loading={loading} /> : null}
+      {tab === "serving" ? (
+        <div className="flex flex-col gap-3">
+          {fleetCacheTiers.hasData ? (
+            <CacheTiersCard
+              data={rows}
+              rangeSeconds={rangeSeconds}
+              summary={fleetCacheTiers}
+              loading={loading}
+              height={200}
+            />
+          ) : null}
+          <ChartGrid cards={servingCards} loading={loading} />
+        </div>
+      ) : null}
 
       {tab === "topology" ? (
         <div className="flex flex-col gap-3">
@@ -859,6 +894,7 @@ function Dashboard({
             topology={summary?.topology ?? []}
             latest={latest}
             gpus={displayGpus}
+            engineCacheTiers={engineCacheTiers}
           />
           <AdaptiveTopology gpus={displayGpus} />
         </div>

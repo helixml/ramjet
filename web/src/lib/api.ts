@@ -77,6 +77,12 @@ export interface ServingSample {
   cache_hit_pct: number | null
   /** Which layer `cache_hit_pct`/`cached_tps` came from. Absent when both are. */
   cache_hit_source?: CacheHitSource | null
+  /** Fleet-wide cached prompt tokens/sec served from L1 (GPU VRAM / device). */
+  cache_l1_tps?: number | null
+  /** Fleet-wide cached prompt tokens/sec served from L2 (host DRAM HiCache). */
+  cache_l2_tps?: number | null
+  /** Fleet-wide cached prompt tokens/sec served from L3 (NVMe / storage HiCache). */
+  cache_l3_tps?: number | null
   upstreams?: UpstreamSample[]
 }
 
@@ -96,6 +102,12 @@ export interface EngineSample {
   gen_tps: number | null
   prompt_tps: number | null
   prefix_hit_pct: number | null
+  /** Cached prompt tokens/sec served from L1 (GPU VRAM / device). */
+  cache_l1_tps?: number | null
+  /** Cached prompt tokens/sec served from L2 (host DRAM HiCache). */
+  cache_l2_tps?: number | null
+  /** Cached prompt tokens/sec served from L3 (NVMe / storage HiCache). */
+  cache_l3_tps?: number | null
 }
 
 export interface EnergySample {

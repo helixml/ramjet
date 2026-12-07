@@ -1,7 +1,8 @@
 import { ArrowRight, Boxes, Cpu, Network } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { endpointLabel, fmtNum, fmtPct } from "@/lib/format"
+import { endpointLabel, fmtCount, fmtNum, fmtPct } from "@/lib/format"
+import { fmtTierShare, type CacheTierSummary } from "@/lib/cacheTiers"
 import type { GpuSample, Sample, ServingTopologyEngine } from "@/lib/api"
 
 function engineLetter(index: number): string {
@@ -17,10 +18,12 @@ export function ServingTopology({
   topology,
   latest,
   gpus,
+  engineCacheTiers,
 }: {
   topology: ServingTopologyEngine[]
   latest: Sample | null
   gpus: GpuSample[]
+  engineCacheTiers?: Map<string, CacheTierSummary>
 }) {
   return (
     <Card>
@@ -60,6 +63,7 @@ export function ServingTopology({
               {topology.map((engine) => {
                 const serving = latest?.serving?.upstreams?.[engine.upstream]
                 const metrics = latest?.engines?.[engine.upstream]
+                const tiers = engineCacheTiers?.get(engine.endpoint)
                 const status = healthLabel(serving?.up)
                 const color = `var(--chart-${(engine.upstream % 5) + 2})`
                 return (
@@ -125,6 +129,50 @@ export function ServingTopology({
                         <div className="text-[10px] text-muted-foreground">KV cache</div>
                       </div>
                     </div>
+
+                    {tiers?.hasData ? (
+                      <div
+                        className="mt-3 grid grid-cols-3 gap-2 border-t border-border/60 pt-2.5"
+                        title="Cached prompt tokens served by tier over the selected time range"
+                      >
+                        <div>
+                          <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                            <span aria-hidden className="size-1.5 rounded-full" style={{ background: "var(--chart-1)" }} />
+                            L1 GPU
+                          </div>
+                          <div className="font-mono text-xs font-medium tabular-nums">
+                            {fmtCount(Math.round(tiers.l1Tokens))}
+                            <span className="text-faint-foreground ml-1 text-[10px]">
+                              {fmtTierShare(tiers.l1SharePct, tiers.l1Tokens)}
+                            </span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                            <span aria-hidden className="size-1.5 rounded-full" style={{ background: "var(--chart-2)" }} />
+                            L2 Host
+                          </div>
+                          <div className="font-mono text-xs font-medium tabular-nums">
+                            {fmtCount(Math.round(tiers.l2Tokens))}
+                            <span className="text-faint-foreground ml-1 text-[10px]">
+                              {fmtTierShare(tiers.l2SharePct, tiers.l2Tokens)}
+                            </span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                            <span aria-hidden className="size-1.5 rounded-full" style={{ background: "var(--chart-3)" }} />
+                            L3 NVMe
+                          </div>
+                          <div className="font-mono text-xs font-medium tabular-nums">
+                            {fmtCount(Math.round(tiers.l3Tokens))}
+                            <span className="text-faint-foreground ml-1 text-[10px]">
+                              {fmtTierShare(tiers.l3SharePct, tiers.l3Tokens)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 )
               })}

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.11.3 — 2026-12-07
+
+- Tiered prefix-cache telemetry (L1 GPU, L2 Host DRAM, L3 NVMe) in MachineView
+  (`src/machineview.rs`) and the web dashboard (`web/src/`):
+  - Scrapes SGLang's per-tier cached prompt token counters from
+    `sglang:cached_tokens_total{cache_source="device"|"host"|"storage"}` (with
+    fallback to rank-0 `sglang:prefill_effective_tokens_total` when
+    `cache_source` labels are absent), baselining absent sibling tiers at `0.0`
+    so the very first lazy L2/L3 hit burst is captured cleanly.
+  - Adds optional, backwards-compatible `cache_l1_tps`, `cache_l2_tps`, and
+    `cache_l3_tps` fields to `ServingSample` and `EngineSample` (preserving full
+    compatibility with persisted MachineView snapshots and omitting tiered
+    fields for engines that do not report them).
+  - Adds the **Cache hits by tier** card (`CacheTiersCard`) to **Overview** and
+    **Serving**, showing window-integrated token totals and shares for L1 GPU,
+    L2 Host, and L3 NVMe, a proportional split bar, a stacked `tok/s` timeline
+    with table toggle, and an **L2 + L3** zoom toggle so smaller host/NVMe
+    bursts remain legible beside L1 hits.
+  - Displays per-engine L1 GPU / L2 Host / L3 NVMe hit totals and shares on
+    reporting engine cards in the **Topology** tab (`ServingTopology`).
+
 ## 0.11.2 — 2026-12-07
 
 - Long-session miss detection for SGLang zero-hit responses. `LongSessions`
