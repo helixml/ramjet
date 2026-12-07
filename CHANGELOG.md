@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.11.2 — 2026-12-07
+
+- Long-session miss detection for SGLang zero-hit responses. `LongSessions`
+  (`src/long_session.rs`) now treats an omitted `cached_tokens` (`None`) on a
+  completed response as an explicit cache miss (`Some(0)`) once that upstream
+  has previously reported positive `cached_tokens` (`cache_reported[upstream]`),
+  matching SGLang's behavior of omitting `prompt_tokens_details` on zero-hit
+  requests. Previously, omitted fields bypassed eviction of stale residents on
+  miss.
+- `bench/snapshot_roi.py` now applies the same accounting rule: HTTP 200
+  requests with omitted `cached_tokens` from an upstream that has reported
+  positive `cached_tokens` in the same container are counted as `0.0` cached
+  tokens instead of being dropped from cache-hit telemetry.
+- Node06 GLM-5.3-Flash L2 host + L3 NVMe prefix cache (`deploy/glm53_flash_sm120`)
+  and long-session placement tuning (`deploy/qwen38_glm53_kev`):
+  - Added `Dockerfile.hicache-file-mamba-tp` and
+    `patch-hicache-file-mamba-tp.py` over SGLang `v0.4.3` to fix Compressed-DSA
+    page-size mismatch (`64`-token physical KV/indexer pages vs `256`-token
+    tree pages) and TP-sharded Mamba state persistence + lockstep LRU eviction
+    in `HiCacheFile` / `LRUFileEvictor` / `UnifiedTreeCore` / `UnifiedRadixCache`.
+  - Enabled L2+L3 HiCache (`--enable-hierarchical-cache --hicache-size=7
+    --hicache-storage-backend=file --hicache-write-policy=write_through
+    --hicache-storage-prefetch-policy=wait_complete`, `max_size=150G`,
+    `min_free_space=200G`) on per-replica ZFS NVMe paths
+    `/prod/glm53-hicache/{b,c,d,e}`, paired with a `6 GiB` ZFS ARC cap on
+    node06. Qualified 72K-token L3 NVMe restore at `99.69%` cached (`9.11s →
+    2.49s` TTFT, `3.66×` faster) with exact multi-needle recall across start,
+    middle, and end of context.
+  - Lowered `RJ_ROUTE_LONG_SESSION_TOKENS` on node06 from `100000` to `48000`
+    so mid-size 48K–100K conversations receive capacity-aware placement.
+
 ## 0.11.1 — 2026-12-04
 
 - Qwen4-35B-A3B serving support. Added the `qwen4-35b-a3b` multimodal model

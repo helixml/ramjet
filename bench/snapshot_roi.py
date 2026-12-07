@@ -221,7 +221,8 @@ def pair_requests(stream, upstreams, since_ms=None, until_ms=None, exclude=()):
     """
     pending = collections.defaultdict(dict)
     first_seen = {}
-    requests = []
+    staged = []
+    cache_reported = set()
     skipped = collections.Counter()
     for container, record in stream:
         unix_ms = record.get("unix_ms")
@@ -249,9 +250,13 @@ def pair_requests(stream, upstreams, since_ms=None, until_ms=None, exclude=()):
         if record.get("status") != 200:
             skipped[f"status_{record.get('status')}"] += 1
             continue
-        if record.get("prompt_tokens") is None or record.get("cached_tokens") is None:
+        prompt_tokens = record.get("prompt_tokens")
+        if prompt_tokens is None:
             skipped["missing_usage"] += 1
             continue
+        raw_cached = record.get("cached_tokens")
+        if raw_cached is not None and float(raw_cached) > 0:
+            cache_reported.add((container, record["upstream"]))
         if type(start.get("v")) is not int or start["v"] < MIN_AGE_VERSION:
             skipped["pre_v11_journal"] += 1
             continue
@@ -265,6 +270,21 @@ def pair_requests(stream, upstreams, since_ms=None, until_ms=None, exclude=()):
         if record["upstream"] not in candidates:
             skipped["served_candidate_missing"] += 1
             continue
+        staged.append((container, start, record, candidates))
+
+    requests = []
+    for container, start, record, candidates in staged:
+        raw_cached = record.get("cached_tokens")
+        if raw_cached is None:
+            # SGLang omits prompt_tokens_details when cached_tokens == 0.
+            # Treat omitted cached_tokens as 0 only when the same upstream has
+            # reported positive cached_tokens in the same container.
+            if (container, record["upstream"]) not in cache_reported:
+                skipped["missing_usage"] += 1
+                continue
+            cached_tokens = 0.0
+        else:
+            cached_tokens = min(float(raw_cached), float(record["prompt_tokens"]))
         requests.append(
             Request(
                 container=container,
@@ -273,7 +293,7 @@ def pair_requests(stream, upstreams, since_ms=None, until_ms=None, exclude=()):
                 finish_ms=record["unix_ms"],
                 upstream=record["upstream"],
                 prompt_tokens=float(record["prompt_tokens"]),
-                cached_tokens=min(float(record["cached_tokens"]), float(record["prompt_tokens"])),
+                cached_tokens=cached_tokens,
                 completion_tokens=float(record.get("completion_tokens") or 0),
                 ttft_ms=record.get("ttft_ms"),
                 total_blocks=start["total_blocks"],

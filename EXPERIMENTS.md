@@ -1,5 +1,69 @@
 # node06 experiment journal
 
+## 2026-12-07 — GLM-5.3-Flash L2 Host + L3 NVMe HiCache (Compressed DSA + TP-Sharded Mamba)
+
+**Goal.** Reclaim prefix-cache hit rate across concurrent and returning long
+agent sessions on the 2× TP2 `glm-5.3-flash` pool (`glm53sm120-b`/`-c`, GPUs
+4–7) by enabling SGLang's 3-tier HiCache (GPU L1 → host DRAM L2 → ZFS NVMe L3)
+without disturbing `qwen4-35b-a3b` (GPUs 0–1) or `cyber-frost-35b` (GPUs 2–3),
+and fix two telemetry/routing gaps observed on live traffic (omitted
+`cached_tokens` on SGLang zero-hit misses and the `100k` long-session threshold).
+
+**Host prerequisites applied on `node06`:**
+- Stopped stale Dec 4 `hf download` processes and removed unused 35 GB
+  `vllm/vllm-openai:qwen4` image (`/` free space restored to `62 GiB`).
+- Capped ZFS ARC from `16 GiB` to `6 GiB` (`6442450944` bytes, persisted in
+  `/etc/modprobe.d/zfs-ramjet.conf`), lifting baseline `MemAvailable` to
+  `54 GiB` prior to HiCache.
+- Created ZFS dataset `prod/glm53-hicache` (`recordsize=1M compression=off
+  atime=off primarycache=metadata sync=disabled`, `1.8 TB` free) with private
+  per-replica directories `/prod/glm53-hicache/{b,c,d,e}`.
+
+**Pinned runtime artifact (`Dockerfile.hicache-file-mamba-tp`):**
+- Built over `sha256:faec1edf65b6a614b38309d3894da102f2cb41cf06d0e939476c79c21ca88c97`:
+  `ramjet/glm53-sm120:hicache-file-mamba-tp-r2`
+  (`sha256:f5a5229487e7d53e13c5164256e2c416a1bac086bf2c48b4bf2f57a227762c1b`,
+  `patch-hicache-file-mamba-tp.py` SHA-256
+  `c8f7253ac236912f9f2c00c2812ac4afc0d6115c6e53d9a6d17f43f2771fc7ec`).
+- Fixes two upstream SGLang `v0.4.3` L3 file-storage blockers:
+  1. **Compressed-DSA page-size mismatch:** `UnifiedTreeCore` /
+     `UnifiedRadixCache` widened tree `page_size` to `256` (`64 * index_kpool`)
+     while physical KV and DSA indexer pages are `64` tokens, causing stock
+     SGLang to raise `ValueError` for L3 backends. The patch keys storage hashes
+     on physical 64-token pages while flooring L3 prefetch hits to 256-token
+     tree page multiples.
+  2. **TP-sharded Mamba state collision & eviction:** Stock `HiCacheFile`
+     skipped non-rank-0 writes for MLA and wrote all ranks to the same
+     `.mamba` filename. The patch namespaces Mamba files per TP rank
+     (`*.mamba_tp{rank}_{size}_*.bin`), allows every TP rank to persist/read
+     its own Mamba shard while rank 0 owns KV/indexer writes, and evicts
+     sibling TP Mamba shards in lockstep in `LRUFileEvictor`.
+
+**Host memory & pool sizing (`--hicache-size=7`, isolated `glm53sm120-c`):**
+- Per rank: `539,456` L2 KV tokens (`3.42 GB`, exceeding the `499,968`-token
+  GPU KV pool to prevent L2 truncation during full-context L3 prefetch),
+  `2.75 GB` L2 Mamba pool, `0.85 GB` L2 DSA indexer pool (`8,429` pages).
+- Cgroup `anon+shmem` delta vs HiCache-off `glm53sm120-b`: `11.19 GiB →
+  23.15 GiB` (**`+11.96 GiB`/replica**, ~`24 GiB` across `b`+`c`, leaving
+  `~22–23 GiB` `MemAvailable` on 125 GiB `node06` with zero swap growth).
+
+**Isolated L3 NVMe qualification (`glm53sm120-c`, `127.0.0.1:8063`, `glm53_flash_sm120_canary_isolated`):**
+- Rollout guard: `32f504845b389291c47c9d2c82154a36` (`status=passed`,
+  `hicache_attached=True`, `pools=KV + MAMBA + INDEXER`, `cap=150G`,
+  `min_free=200G`).
+- Qualification pass 2 (`ce773a22b1cdad26ab5b1056f48d2790`, `status=passed`,
+  zero errors/warnings in engine logs):
+
+| Phase | Prompt tokens | Cached tokens | Cache source | TTFT | Effective prefill | Recall / correctness |
+|---|---:|---:|---|---:|---:|---|
+| Cold seed (3 needles at start/mid/end) | 72,343 | 0 (`null`) | cold | `9.1109 s` | `7,940 tok/s` | 3/3 exact; wrote `+1,128` KV, `+1,128` indexer, `+3` `mamba_tp0_2`, `+3` `mamba_tp1_2` (`+807.4 MB`) |
+| `POST /flush_cache` | — | — | L1+L2 evicted | `0.984 s` | — | All `6,442` NVMe files (`3.58 GB`) retained in `/prod/glm53-hicache/c` |
+| L3 NVMe restore (extended turn) | 72,416 | **72,192 (99.69%)** | **`storage` (TP0+TP1)** | **`2.4912 s` (3.66×)** | **`29,069 tok/s`** | **3/3 exact reverse recall** (`NEEDLE_GAMMA/BETA/ALPHA`) |
+| Nullable tool-call (`["string", "null"]`) | — | — | — | `0.2057 s` | — | Clean streamed `lookup_record({"record_id":"rec-42","tag":null})` |
+
+Pass 1 (`70,945 → 71,018` tokens) likewise restored `70,912 / 71,018` (`99.85%`)
+from NVMe L3 (`8.94 s → 2.64 s`, `3.38×`) with exact 3/3 reverse recall.
+
 ## 2026-12-04 — Qwen4-35B-A3B serving matrix and 2× TP1 Ramjet prefix-locality qualification
 
 Stopped one GLM-5.3-Flash TP2 replica (`glm53sm120-e`, GPUs 2–3) under

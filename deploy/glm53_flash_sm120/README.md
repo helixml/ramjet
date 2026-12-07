@@ -35,8 +35,11 @@ Immutable inputs:
   `8ed76f9da2aa782b3e9374d00687186624fd383e98acf9ba0d6ac9759e1425d7`.
 - SwiGLU-clamp image on node06 (`Dockerfile.swiglu-clamp` over the
   nullable-parser image): `sha256:899fe8eb0f563b6654125f7b1c3ac7ad497e5c2e02256b30dc8fd7059e957a64`.
-- Serving image on node06 (`Dockerfile.pcie-ipc-chunked` over the
+- Chunked PCIe IPC image on node06 (`Dockerfile.pcie-ipc-chunked` over the
   SwiGLU-clamp image): `sha256:faec1edf65b6a614b38309d3894da102f2cb41cf06d0e939476c79c21ca88c97`.
+- Serving image on node06 (`Dockerfile.hicache-file-mamba-tp` over the
+  chunked PCIe IPC image): `sha256:f5a5229487e7d53e13c5164256e2c416a1bac086bf2c48b4bf2f57a227762c1b`
+  (`patch-hicache-file-mamba-tp.py` SHA-256 `c8f7253ac236912f9f2c00c2812ac4afc0d6115c6e53d9a6d17f43f2771fc7ec`).
 
 Both replicas use the release's qualified TP2/C4 settings plus the prefix-cache
 settings below, with distinct writable compilation caches. TP4 is not admitted: the
@@ -191,14 +194,48 @@ other session's prefix while the 500k-token KV pool was far from full.
 - `--mamba-max-states-per-path=2` keeps each path's tail and the state before
   it, plus every fork (for example a shared system prompt). Agent loops resume
   from the tail, so this costs them nothing and doubles session capacity.
-- `--enable-hierarchical-cache --hicache-size=4` was originally added for the
-  two-replica topology (~16-18 GB host Shmem). On the four-replica topology on
-  125 GiB node06 it pinned ~38.9 GiB of host Shmem across 8 TP ranks,
-  exhausting 100% of swap (8/8 GiB) and swapping out active scheduler processes
-  (`rank_timeout` probe failures) while contributing only 0.6-1.4% of live
-  cached tokens over 10 days. It was removed on 2026-11-28; four replicas
-  already provide 112 GPU mamba slots and 2M GPU KV tokens directly, and
-  `--mamba-max-states-per-path=2` remains active.
+- **L2 host + L3 NVMe HiCache (2026-12-07, two-replica `b`/`c` topology):**
+  On the current two-replica GLM topology (GPUs 4-7 alongside Qwen4 on 0-1 and
+  Cyber-Frost on 2-3), ZFS ARC is capped to `6 GiB` (`/etc/modprobe.d/zfs-ramjet.conf`),
+  leaving ~54 GiB `MemAvailable` before HiCache. Each GLM replica runs
+  `--enable-hierarchical-cache --hicache-size=7 --hicache-mem-layout=page_first
+  --hicache-io-backend=kernel --hicache-write-policy=write_through
+  --hicache-storage-backend=file --hicache-storage-prefetch-policy=wait_complete`
+  with a private ZFS NVMe dataset directory `/prod/glm53-hicache/{b,c,d,e}`
+  mounted at `/var/cache/sglang-hicache` (`recordsize=1M compression=off
+  atime=off primarycache=metadata sync=disabled`, `max_size=150G`,
+  `eviction_ratio=0.9`, `min_free_space=200G`).
+  - L2 host pools allocate `539,456` KV tokens (`3.42 GB`), `2.75 GB` Mamba,
+    and `0.85 GB` DSA indexer per rank (`+11.96 GiB` cgroup `anon+shmem` per
+    replica, ~24 GiB total across `b`+`c`, leaving ~22+ GiB `MemAvailable` with
+    zero swap growth). Sizing L2 above the 499,968-token GPU pool eliminates
+    L2 truncation during full-context L3 prefetch.
+  - `Dockerfile.hicache-file-mamba-tp` (`patch-hicache-file-mamba-tp.py`) fixes
+    two upstream SGLang `v0.4.3` blockers on TP=2 Compressed-DSA + Mamba L3
+    file storage: (1) aligns `UnifiedTreeCore` / `UnifiedRadixCache` storage
+    hashes to the physical 64-token transfer page size while flooring L3
+    prefetch hits to 256-token Compressed-DSA tree pages, and (2) namespaces
+    Mamba state files per TP rank (`*.mamba_tp{rank}_{size}_*.bin`), allows
+    non-rank-0 MLA ranks to persist their own Mamba shards, and evicts sibling
+    TP Mamba shards in lockstep from `LRUFileEvictor`. Build it where the
+    chunked PCIe IPC tag resolves to its pinned ID:
+
+    ```bash
+    docker build --network=none -f Dockerfile.hicache-file-mamba-tp \
+      -t ramjet/glm53-sm120:hicache-file-mamba-tp-r2 .
+    ```
+  - Qualified on isolated `glm53sm120-c` (`run_id=ce773a22b1cdad26ab5b1056f48d2790`):
+    a cold 72,343-token multi-needle prompt took `9.11s` TTFT and wrote
+    `+1,128` KV + `+1,128` indexer + `+3` `mamba_tp0_2` + `+3` `mamba_tp1_2`
+    files (`+807.4 MB`) to `/prod/glm53-hicache/c`. After `POST /flush_cache`
+    evicted L1+L2 completely, the follow-up turn (72,416 tokens) restored
+    `72,192 / 72,416` tokens (`99.69%`) directly from NVMe L3
+    (`cache_source="storage"` on both TP0 and TP1) in `2.49s` TTFT (**3.66×
+    faster**, `29,069 eff tok/s`) with exact reverse recall of all three
+    needles and clean nullable `["string", "null"]` tool-call streaming.
+  - Note: on a four-replica (`b`/`c`/`d`/`e`) rollback on 125 GiB `node06`,
+    four replicas at `--hicache-size=7` would pin ~48 GiB of host memory; lower
+    `GLM53_HICACHE_SIZE` or disable HiCache before starting all four replicas.
 - `--enable-int8-mamba-checkpoint` remains rejected: this build wires it only
   into the older `MambaRadixCache` and carves from headroom that does not exist
   here.
@@ -222,7 +259,7 @@ historical two-replica probe):
 
 c4 decode throughput was unchanged (300 GSM8K questions: 87.2s cap 4, 88.5s
 with HiCache). The shared load balancer additionally places conversations over
-100k tokens via `RJ_ROUTE_LONG_SESSION_*` (`src/long_session.rs`).
+48k tokens via `RJ_ROUTE_LONG_SESSION_*` (`src/long_session.rs`).
 
 Roll one replica at a time with `node06-engine-rollout.sh` beneath the thermal
 guard while the peer serves. For a candidate, pass a full experiment copy of

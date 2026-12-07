@@ -115,11 +115,15 @@ class Glm53Sm120DeployTests(unittest.TestCase):
             "Dockerfile.swiglu-clamp",
             "Chunked PCIe IPC all-reduce",
             "Dockerfile.pcie-ipc-chunked",
+            "Dockerfile.hicache-file-mamba-tp",
+            "/prod/glm53-hicache",
         ):
             self.assertIn(required, readme)
         self.assertIn("${GLM53_MAMBA_MAX_STATES_PER_PATH:-2}", compose)
-        self.assertNotIn("--enable-hierarchical-cache", compose)
-        self.assertNotIn("--hicache-size", compose)
+        self.assertIn("--enable-hierarchical-cache", compose)
+        self.assertIn("--hicache-size=${GLM53_HICACHE_SIZE:-7}", compose)
+        self.assertIn("--hicache-storage-backend=file", compose)
+        self.assertIn("SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR: /var/cache/sglang-hicache", compose)
 
 
 if __name__ == "__main__":

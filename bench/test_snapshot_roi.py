@@ -150,6 +150,27 @@ class PairingTest(unittest.TestCase):
             stream = list(snapshot_roi.read_sources([str(path)]))
         self.assertEqual([record["event"] for _, record in stream], ["start", "finish"])
 
+    def test_omitted_cached_tokens_becomes_zero_when_upstream_reports_hits(self):
+        # SGLang omits prompt_tokens_details on 0-hit misses even when
+        # --enable-cache-report is active. Once upstream 1 reports a positive
+        # hit in container "c", earlier and later cached_tokens=None records on
+        # ("c", 1) are treated as 0.0; upstream 2 never reports a hit so its None
+        # record stays missing_usage.
+        stream = [
+            ("c", start(1, T0, 20, [(1, 0, []), (2, 0, [])])),
+            ("c", {**finish(1, T0 + 1_000, 1, 10_000, 0), "cached_tokens": None}),
+            ("c", start(2, T0 + 2 * HOUR, 40, [(1, 20, [[20, 2 * HOUR - 1_000]]), (2, 0, [])])),
+            ("c", {**finish(2, T0 + 2 * HOUR + 2_000, 1, 20_000, 0), "cached_tokens": None}),
+            ("c", start(3, T0 + 2 * HOUR + 5_000, 42, [(1, 40, [[40, 3_000]]), (2, 0, [])])),
+            ("c", finish(3, T0 + 2 * HOUR + 6_000, 1, 21_000, 20_000)),
+            ("c", start(4, T0 + 2 * HOUR + 7_000, 20, [(1, 0, []), (2, 0, [])])),
+            ("c", {**finish(4, T0 + 2 * HOUR + 8_000, 2, 10_000, 0), "cached_tokens": None}),
+        ]
+        requests, result, skipped = run(stream)
+        self.assertEqual([(r.seq, r.cached_tokens) for r in requests], [(1, 0.0), (2, 0.0), (3, 20_000.0)])
+        self.assertEqual(dict(skipped), {"missing_usage": 1})
+        self.assertEqual(row(result, "same_replica", "inf")["avoidable_tokens"], 10_000)
+
 
 class LinkingTest(unittest.TestCase):
     def test_deepest_block_age_links_a_continuation(self):

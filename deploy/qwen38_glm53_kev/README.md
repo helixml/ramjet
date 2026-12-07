@@ -13,10 +13,10 @@ are likewise stopped for a 4× TP2 GLM-5.3 rollback. `RJ_MODEL_ALIASES` keeps
 The `qwen3.8-flash-next` alias was removed on 2026-11-10; requests for that
 model get `404`.
 
-Long-conversation placement is on (`RJ_ROUTE_LONG_SESSION_TOKENS=100000`,
+Long-conversation placement is on (`RJ_ROUTE_LONG_SESSION_TOKENS=48000`,
 capacities `500000` per GLM replica, `772480` per Qwen4 TP1 replica, and
 `779328` per Cyber-Frost-35B TP1 replica).
-A conversation of at least 100k tokens is moved off a replica whose modelled
+A conversation of at least 48k tokens is moved off a replica whose modelled
 long residents would overflow its KV pool, and the prefix-index blocks of a
 conversation the model evicts stop attracting traffic. Watch
 `ramjet_route_long_session_total{outcome}` and
