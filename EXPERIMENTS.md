@@ -64,6 +64,27 @@ and fix two telemetry/routing gaps observed on live traffic (omitted
 Pass 1 (`70,945 → 71,018` tokens) likewise restored `70,912 / 71,018` (`99.85%`)
 from NVMe L3 (`8.94 s → 2.64 s`, `3.38×`) with exact 3/3 reverse recall.
 
+**Live production rollout & Ramjet `v0.11.2` deployment (`node06`):**
+- Rolled `glm53sm120-c` onto canonical `glm53_flash_sm120_default` under guard
+  `562e4dd8b6d677fa234313082a4d7cb3` (`status=passed`, 914 s, peak GPU 77 °C),
+  confirmed `6/6` `ramjet_upstream_up=1`, then rolled `glm53sm120-b` under guard
+  `9762a3206405fd372c2c8eaa83dae4ec` (`status=passed`, 924 s, peak GPU 78 °C).
+- Recreated `ds4-loadbalancer` only (`qwen_alias_release_20261003t081601z`) under
+  `/run/lock/ramjet-node06-deployment.lock` with
+  `ghcr.io/helixml/ramjet:rust-b04ad6d@sha256:18a793c4eb99dcedce9b78c80dbb6dc921e8146f8b9cd5cf7fb924b0889fb68f`
+  (`v0.11.2`, `RJ_ROUTE_LONG_SESSION_TOKENS=48000`) without restarting any
+  inference engine (rollback target: `sha256:f67c94488acd7a584ca99de31961eb132f2b0349a24c949e35701850c5bee1cf`).
+- Verified `/health` `6/6` healthy (`ramjet_upstream_up=1` on all 6 upstreams),
+  host `MemAvailable=28 GiB` with zero swap growth, active live L2/L3 cache
+  population (`/prod/glm53-hicache/b`: `5.5 GB`, `16,316` files; `/prod/glm53-hicache/c`:
+  `25 GB`, `29,250` files; `520,704` and `537,600` L2 host tokens used), and
+  synthetic HTTP 200 completions across `glm-5.3-flash`, `qwen4-35b-a3b`, and
+  `cyber-frost-35b`.
+- Tagged `v0.11.2` on `b04ad6d746c3e826e9eb1b9594db45366a9fce32`, promoted
+  `ghcr.io/helixml/ramjet:v0.11.2@sha256:18a793c4...` and
+  `ghcr.io/helixml/ramjet:companion-v0.11.2@sha256:206a0cfd...`, and published
+  GitHub Release `v0.11.2`.
+
 ## 2026-12-04 — Qwen4-35B-A3B serving matrix and 2× TP1 Ramjet prefix-locality qualification
 
 Stopped one GLM-5.3-Flash TP2 replica (`glm53sm120-e`, GPUs 2–3) under
