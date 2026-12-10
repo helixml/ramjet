@@ -82,7 +82,7 @@ The production bundle is built in the Dockerfile's `ui` stage and copied to
 `/ui` in the LB image, where the Rust side serves it on the metrics listener
 (`:9090` in-container, `:8007` on node06). With the metrics port published
 on the box's tailnet address, no dev server is needed at all — anyone on the
-VPN opens http://100.89.187.17:8007/ui/ directly.
+VPN opens http://100.71.239.115:8007/ui/ directly.
 
 ## Runtime configuration (LB side)
 

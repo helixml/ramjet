@@ -1,5 +1,29 @@
 # node06 experiment journal
 
+## 2026-12-10 — node06 Tailscale IP moved; LB tailnet bindings were silently dead
+
+On 2026-12-08 20:21 UTC node06 re-logged into Tailscale and joined the
+`tail2a68ec` tailnet, changing its address from `100.89.187.17` to
+`100.71.239.115`. The `qwen38_glm53_kev` LB was recreated on 2026-12-09 with
+both tailnet port bindings (`:8006` API, `:8007` metrics/machine view) still
+pinned to the old address. Because node06 sets `net.ipv4.ip_nonlocal_bind=1`,
+`docker-proxy` bound the non-existent address without error: the container
+reported healthy while `http://node06.tail2a68ec.ts.net:8007/ui/` was
+unreachable. Loopback bindings and the Caddy ingress were unaffected.
+
+Fix: all unpinned Compose files, validators, and docs now use
+`100.71.239.115`. The SHA-256-pinned retired stacks (`qwen38_flash_next`,
+`glm53_flash_nvidia`) were left unchanged. On node06 only the two `host_ip`
+lines differed between renders; `ds4-loadbalancer` was recreated LB-only under
+the deployment lock with the same image
+(`rust-3328c0a@sha256:4df4026f…`). Afterward all six upstreams reported
+`ramjet_upstream_up 1`, and the UI and `/health` returned 200 over the tailnet.
+On-box backup: `docker-compose.yaml.bak-20261210-pre-tailscale-ip`.
+
+Lesson: with `ip_nonlocal_bind=1`, a stale host IP in a port binding fails
+silently. After any Tailscale re-login, check `tailscale ip -4` against the
+`ss -ltn` listeners.
+
 ## 2026-12-07 — GLM-5.3-Flash L2 Host + L3 NVMe HiCache (Compressed DSA + TP-Sharded Mamba)
 
 **Goal.** Reclaim prefix-cache hit rate across concurrent and returning long

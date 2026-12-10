@@ -34,7 +34,7 @@ master bearer before dispatch. Caddy no longer checks the bearer; it only
 proxies `/v1/*`. The GLM engines do not check keys, so Ramjet must never run
 with tokens `off` while Caddy passes requests through. Token hashes and the
 per-token usage store live in root-owned mode-0700 `/var/lib/ramjet-api`.
-Manage tokens from the dashboard (`http://100.89.187.17:8007/ui/#tokens`) or
+Manage tokens from the dashboard (`http://100.71.239.115:8007/ui/#tokens`) or
 `POST /api/tokens` with the UI token; contract in `docs/api-tokens.md`.
 
 Recreate the LB in place (hold the deployment lock; the container belongs to

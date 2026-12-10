@@ -18,8 +18,8 @@ services:
       # API on the Tailscale interface (2026-12-04): remote clients such as
       # opencode reach the LB directly; Ramjet stays the token authority
       # (RJ_API_TOKENS_MODE=on), so this is not an unauthenticated surface.
-      - "100.89.187.17:${LB_TAILSCALE_API_PORT:-8006}:8000"
-      - "100.89.187.17:${LB_TAILSCALE_METRICS_PORT:-8007}:9090"
+      - "100.71.239.115:${LB_TAILSCALE_API_PORT:-8006}:8000"
+      - "100.71.239.115:${LB_TAILSCALE_METRICS_PORT:-8007}:9090"
     volumes:
       - /var/lib/ramjet-machineview:/machineview
       # Minted API token hashes and the per-token usage store

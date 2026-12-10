@@ -12,7 +12,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--url",
-        default="http://100.89.187.17/v1/chat/completions",
+        default="http://100.71.239.115/v1/chat/completions",
     )
     parser.add_argument("--model", default="glm-5.3-flash")
     parser.add_argument("--caddyfile", default="/etc/caddy/Caddyfile")

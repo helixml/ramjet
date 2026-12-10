@@ -11,7 +11,7 @@ services:
     ports:
       - "127.0.0.1:${LB_API_PORT:-8006}:8000"
       - "127.0.0.1:${LB_METRICS_PORT:-8007}:9090"
-      - "100.89.187.17:${LB_TAILSCALE_METRICS_PORT:-8007}:9090"
+      - "100.71.239.115:${LB_TAILSCALE_METRICS_PORT:-8007}:9090"
     volumes:
       - /var/lib/ramjet-machineview:/machineview
     networks:
