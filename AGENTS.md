@@ -769,7 +769,7 @@ before any enforcement render. Missing or malformed telemetry must break
 detection consecutiveness, not become an availability quarantine.
 
 ```bash
-ssh node06            # root@100.89.187.17 via Tailscale
+ssh node06            # root@100.71.239.115 via Tailscale
 ```
 
 Layout on the box:

@@ -120,7 +120,7 @@ def validate(document: dict) -> None:
     expected_ports = {
         ("127.0.0.1", "8006", 8000),
         ("127.0.0.1", "8007", 9090),
-        ("100.89.187.17", "8007", 9090),
+        ("100.71.239.115", "8007", 9090),
     }
     if ports != expected_ports:
         fail("public/metrics bind shape drift")

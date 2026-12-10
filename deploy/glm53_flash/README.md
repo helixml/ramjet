@@ -5,7 +5,7 @@ TP4 engines behind Ramjet. Start only one named engine until its loader,
 SM120 kernels, host-memory peak, protocol behavior, and thermal state pass.
 
 The authenticated OpenAI-compatible client base is
-`http://100.89.187.17/v1`. Model-named ingress aliases are maintained by the
+`http://100.71.239.115/v1`. Model-named ingress aliases are maintained by the
 node infrastructure configuration for compatibility and are not part of this
 deployment contract.
 
