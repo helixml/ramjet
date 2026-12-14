@@ -139,15 +139,9 @@ impl ReplicaModel {
         let idx = concurrency_bucket(inflight_at_dispatch);
         #[allow(clippy::cast_precision_loss)]
         let n = inflight_at_dispatch.max(1) as f64;
-        // Total throughput μ(N) ≈ N / E[latency(N)] by Little's Law (req/s),
-        // or token-weighted when token usage is reported.
-        let req_rate = n / dur_s;
-        let rate = if total_tokens > 0 {
-            // Keep a bounded, unit-consistent req/s estimate scaled gently by work.
-            req_rate
-        } else {
-            req_rate
-        };
+        // Total throughput μ(N) ≈ N / E[latency(N)] by Little's Law (req/s).
+        let _ = total_tokens;
+        let rate = n / dur_s;
         let bucket = &mut self.buckets[idx];
         if bucket.samples == 0 {
             bucket.latency_s = dur_s;
