@@ -1668,9 +1668,11 @@ impl Proxy {
             &ramp_fractions,
             adaptive_penalties.as_ref(),
         );
-        // Compaction-boundary model switch (Devin Fusion pattern): only switch
-        // models at turn 1 / context compaction (when prefix overlap is zero)
-        // so mid-session turns stay pinned to their warm KV cache.
+        // Cold-prefix / compaction-boundary model switch (Devin Fusion KV-economics
+        // pattern): only switch models when the source model holds zero cached prefix
+        // (`overlap_blocks == 0` — turn 1, context compaction resets, or cold eviction,
+        // where a full prefill would already be paid anyway), keeping warm mid-session
+        // turns pinned to their cached source model.
         let mut configured_model = configured_model;
         if let Some(src_model) = configured_model
             && let Some(target_model) = self.inner.config.model_compaction_routes.get(src_model)
@@ -2812,6 +2814,19 @@ impl Proxy {
         let src_owned = src.to_owned();
         let target_owned = target_model.to_owned();
         let dp_rank = self.inner.config.upstream_dp_rank(target_idx);
+        let est_prefill = self
+            .inner
+            .router
+            .estimate_uncached_prefill_tokens(shadow_body.len(), 0);
+        let Some(mut load_guard) =
+            self.acquire_for_dispatch_with_prefill(target_idx, 1, est_prefill, false)
+        else {
+            metrics
+                .shadow_eval
+                .with_label_values(&[&src_owned, &target_owned, "not_admitted"])
+                .inc();
+            return;
+        };
         tokio::spawn(async move {
             let _permit = permit;
             let started = Instant::now();
@@ -2823,6 +2838,7 @@ impl Proxy {
                 Ok(Ok(mut resp)) => {
                     let status = resp.status();
                     let first = resp.chunk().await;
+                    load_guard.release_prefill_tokens();
                     let ttft = started.elapsed().as_secs_f64();
                     if status.is_success() && first.is_ok() {
                         metrics
@@ -2853,6 +2869,7 @@ impl Proxy {
                         .inc();
                 }
             }
+            drop(load_guard);
         });
     }
 

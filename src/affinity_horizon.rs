@@ -472,10 +472,19 @@ impl Locality {
         self.fresh_overlap.saturating_add(l3_credit)
     }
 
+    /// Blocks evicted past the L1 horizon (preserves `fresh_overlap + stale_blocks == raw_overlap`).
     #[must_use]
     pub const fn stale_blocks(&self) -> usize {
+        self.raw_overlap.saturating_sub(self.fresh_overlap)
+    }
+
+    /// Blocks uncredited after applying the optional L3 discount so that
+    /// `effective_fresh_overlap(w) + stale_blocks_weighted(w) == raw_overlap`
+    /// holds identically for route-journal replay reconstruction.
+    #[must_use]
+    pub fn stale_blocks_weighted(&self, l3_weight: f64) -> usize {
         self.raw_overlap
-            .saturating_sub(self.fresh_overlap.saturating_add(self.l3_overlap))
+            .saturating_sub(self.effective_fresh_overlap(l3_weight))
     }
 }
 
@@ -740,9 +749,11 @@ mod tests {
         assert_eq!(loc.raw_overlap, 12);
         assert_eq!(loc.fresh_overlap, 4);
         assert_eq!(loc.l3_overlap, 6);
-        assert_eq!(loc.stale_blocks(), 2);
+        assert_eq!(loc.stale_blocks(), 8);
         assert_eq!(loc.effective_fresh_overlap(0.5), 7); // 4 + 6*0.5
+        assert_eq!(loc.stale_blocks_weighted(0.5), 5); // 7 + 5 == 12 (raw_overlap)
         assert_eq!(loc.effective_fresh_overlap(0.0), 4);
+        assert_eq!(loc.stale_blocks_weighted(0.0), 8);
     }
 
     #[test]

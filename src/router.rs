@@ -1292,7 +1292,7 @@ impl Router {
                         sticky_eligible,
                         weighted,
                         healthy: serving[index],
-                        stale: locality.stale_blocks(),
+                        stale: locality.stale_blocks_weighted(l3_weight),
                         horizon_ms: locality.horizon_ms,
                         ages: locality.ages.clone(),
                     }
@@ -1370,45 +1370,6 @@ impl Router {
             }
         };
 
-        // Power-of-Two Choices (P2C) for cold / saturation-spillover assignment
-        // across >= 3 healthy eligible replicas.
-        let p2c_outcome = match self.extensions.cold_picker {
-            ColdPicker::LeastLoad => P2cOutcome::Off,
-            ColdPicker::P2c => {
-                let is_cold_or_spillover = scores.first().is_some_and(|s| {
-                    s.overlap == 0 || saturation_outcome == SaturationOutcome::SaturatedSpillover
-                });
-                let healthy_positions: Vec<usize> = scores
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.healthy)
-                    .map(|(pos, _)| pos)
-                    .collect();
-                if !is_cold_or_spillover {
-                    P2cOutcome::SkippedWarm
-                } else if healthy_positions.len() < 3 {
-                    P2cOutcome::SkippedSmallFleet
-                } else {
-                    let h = healthy_positions.len();
-                    let a_idx = (rand_a as usize) % h;
-                    let mut b_idx = (rand_b as usize) % (h - 1);
-                    if b_idx >= a_idx {
-                        b_idx += 1;
-                    }
-                    let pos_a = healthy_positions[a_idx];
-                    let pos_b = healthy_positions[b_idx];
-                    // Since `scores` is already sorted best-first, the smaller position
-                    // has the better score (lower load / cost).
-                    let winner_pos = pos_a.min(pos_b);
-                    if winner_pos > 0 {
-                        let winner = scores.remove(winner_pos);
-                        scores.insert(0, winner);
-                    }
-                    P2cOutcome::Selected
-                }
-            }
-        };
-
         let horizon_observation = if horizon_mode == AffinityHorizonMode::Off {
             AffinityHorizonObservation::off()
         } else {
@@ -1461,11 +1422,74 @@ impl Router {
             &self.config.speculation_profiles,
             preference,
         );
+        let speculation_enforced = self.config.speculation_mode == SpeculationRouteMode::Prefer
+            && matches!(
+                profile_outcome,
+                SpeculationRouteOutcome::Moved | SpeculationRouteOutcome::Match
+            );
         if self.config.speculation_mode == SpeculationRouteMode::Prefer
             && profile_outcome == SpeculationRouteOutcome::Moved
         {
             sort(&mut scores, true);
         }
+
+        // Power-of-Two Choices (P2C) for cold / saturation-spillover assignment
+        // across >= 3 healthy eligible replicas. Runs after horizon and
+        // speculation observations/re-sort so randomized picks neither
+        // contaminate counterfactual telemetry nor get overwritten by Prefer.
+        let p2c_outcome = match self.extensions.cold_picker {
+            ColdPicker::LeastLoad => P2cOutcome::Off,
+            ColdPicker::P2c => {
+                let is_cold_or_spillover = scores.first().is_some_and(|s| {
+                    s.overlap == 0 || saturation_outcome == SaturationOutcome::SaturatedSpillover
+                });
+                let preferred_profile = speculation_enforced.then(|| {
+                    scores
+                        .first()
+                        .and_then(|s| self.config.speculation_profiles.get(s.index))
+                        .copied()
+                        .unwrap_or(SpeculationProfile::Standard)
+                });
+                let healthy_positions: Vec<usize> = scores
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.healthy
+                            && preferred_profile.is_none_or(|wanted| {
+                                self.config
+                                    .speculation_profiles
+                                    .get(s.index)
+                                    .copied()
+                                    .unwrap_or(SpeculationProfile::Standard)
+                                    == wanted
+                            })
+                    })
+                    .map(|(pos, _)| pos)
+                    .collect();
+                if !is_cold_or_spillover {
+                    P2cOutcome::SkippedWarm
+                } else if healthy_positions.len() < 3 {
+                    P2cOutcome::SkippedSmallFleet
+                } else {
+                    let h = healthy_positions.len();
+                    let a_idx = (rand_a as usize) % h;
+                    let mut b_idx = (rand_b as usize) % (h - 1);
+                    if b_idx >= a_idx {
+                        b_idx += 1;
+                    }
+                    let pos_a = healthy_positions[a_idx];
+                    let pos_b = healthy_positions[b_idx];
+                    // Since `scores` is already sorted best-first, the smaller position
+                    // has the better score (lower load / cost).
+                    let winner_pos = pos_a.min(pos_b);
+                    if winner_pos > 0 {
+                        let winner = scores.remove(winner_pos);
+                        scores.insert(0, winner);
+                    }
+                    P2cOutcome::Selected
+                }
+            }
+        };
         let estimated_prefill_tokens = scores
             .first()
             .map_or(0, |score| score.request_prefill_tokens);
@@ -4064,5 +4088,61 @@ mod tests {
         // Replica 0 still gets discounted L3 affinity (8 * 0.5 = 4 blocks) and beats cold replica 1.
         assert_eq!(dec.candidates[0], 0);
         assert_eq!(dec.overlap_blocks, 4);
+        // Journal replay invariant: overlap_blocks + stale_blocks == raw_overlap (4 + 4 == 8).
+        assert_eq!(candidate(&dec, 0).stale_blocks, 4);
+    }
+
+    #[test]
+    fn p2c_preserves_horizon_observation_and_speculation_prefer() {
+        // 4 replicas: 0..2 have no speculation, 2..4 have MTP; horizon enforced.
+        // On a cold request with PreferSpeculative, Prefer moves the winner to an MTP
+        // replica; since only 2 MTP replicas exist, P2C skips rather than overriding Prefer,
+        // and horizon_observation stays NoOverlap (not Moved).
+        let mut cfg = fleet(4, AffinityBasis::Relative);
+        cfg.affinity_horizon = AffinityHorizonConfig {
+            mode: AffinityHorizonMode::Enforce,
+            source: Some(AffinityHorizonSource::Static { seconds: 60 }),
+            l3_capacity_tokens: Vec::new(),
+            l3_affinity_weight: 0.5,
+        };
+        cfg.speculation_mode = SpeculationRouteMode::Prefer;
+        cfg.speculation_profiles = vec![
+            SpeculationProfile::Standard,
+            SpeculationProfile::Standard,
+            SpeculationProfile::Mtp,
+            SpeculationProfile::Mtp,
+        ];
+        let ext = RouterExtensions {
+            cold_picker: ColdPicker::P2c,
+            ..RouterExtensions::default()
+        };
+        let router = Router::with_extensions(cfg, ext);
+        let fps = vec![10, 20, 30, 40];
+        let mut saw_moved = false;
+        let mut saw_match = false;
+        for _ in 0..16 {
+            let (dec, spec, horizon, extras) = router.route_eligible_with_runtime(
+                512,
+                &fps,
+                1,
+                SpeculationPreference::Mtp,
+                &[],
+                &[],
+                None,
+                Instant::now(),
+            );
+            assert_eq!(horizon.outcome, "no_overlap");
+            match spec.outcome {
+                SpeculationRouteOutcome::Moved => saw_moved = true,
+                SpeculationRouteOutcome::Match => saw_match = true,
+                other => panic!("unexpected speculation outcome: {other:?}"),
+            }
+            assert!(
+                dec.candidates[0] == 2 || dec.candidates[0] == 3,
+                "PreferSpeculative must keep an MTP replica even with P2C enabled"
+            );
+            assert_eq!(extras.p2c, P2cOutcome::SkippedSmallFleet);
+        }
+        assert!(saw_moved && saw_match);
     }
 }

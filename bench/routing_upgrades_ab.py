@@ -143,6 +143,7 @@ def run_hotspot_burst(base_url: str, token: str, model: str, concurrency: int, s
     # Concurrent burst sharing sys_prompt + unique heavy uncached tails.
     t_start = time.perf_counter()
     results = []
+    errors = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         futs = []
         for idx in range(concurrency):
@@ -152,8 +153,11 @@ def run_hotspot_burst(base_url: str, token: str, model: str, concurrency: int, s
                 {"role": "user", "content": f"Analyze segment {idx}:\n{tail}\nSummarize in one sentence."},
             ]
             futs.append(pool.submit(stream_chat, base_url, token, model, msgs, max_tokens))
-        for fut in futs:
-            results.append(fut.result())
+        for idx, fut in enumerate(futs):
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                errors.append(f"req_{idx}: {type(exc).__name__}: {exc}")
     wall_s = time.perf_counter() - t_start
 
     ttfts = sorted(r["ttft_ms"] for r in results)
@@ -165,18 +169,21 @@ def run_hotspot_burst(base_url: str, token: str, model: str, concurrency: int, s
     total_prompt = sum(r["prompt_tokens"] for r in results)
     total_cached = sum(r["cached_tokens"] for r in results)
     total_comp = sum(r["completion_tokens"] for r in results)
-    p95_idx = min(len(ttfts) - 1, max(0, int(round(0.95 * (len(ttfts) - 1)))))
+    p95_idx = min(len(ttfts) - 1, max(0, int(round(0.95 * (len(ttfts) - 1))))) if ttfts else 0
     return {
         "salt": salt,
         "warm_upstream": warm["upstream"],
         "warm_ttft_ms": warm["ttft_ms"],
         "concurrency": concurrency,
+        "completed": len(results),
+        "error_count": len(errors),
+        "errors": errors[:8],
         "wall_s": round(wall_s, 3),
-        "ttft_p50_ms": round(statistics.median(ttfts), 1),
-        "ttft_p95_ms": ttfts[p95_idx],
-        "ttft_max_ms": max(ttfts),
-        "elapsed_p50_ms": round(statistics.median(elapseds), 1),
-        "elapsed_max_ms": max(elapseds),
+        "ttft_p50_ms": round(statistics.median(ttfts), 1) if ttfts else None,
+        "ttft_p95_ms": ttfts[p95_idx] if ttfts else None,
+        "ttft_max_ms": max(ttfts) if ttfts else None,
+        "elapsed_p50_ms": round(statistics.median(elapseds), 1) if elapseds else None,
+        "elapsed_max_ms": max(elapseds) if elapseds else None,
         "upstream_split": upstreams,
         "prompt_tokens": total_prompt,
         "cached_tokens": total_cached,
@@ -248,8 +255,9 @@ def main():
         res["metrics_excerpt"] = sat_lines
         print(json.dumps(res, indent=2, sort_keys=True))
     elif args.mode == "isolation":
-        tok_b = args.token_b or args.token
-        res = run_tenant_isolation(args.base_url, args.token, tok_b, args.model, args.shared_tokens)
+        if not args.token_b or args.token_b == args.token:
+            p.error("--mode isolation requires a distinct --token-b (or BENCH_TOKEN_B)")
+        res = run_tenant_isolation(args.base_url, args.token, args.token_b, args.model, args.shared_tokens)
         m = fetch_metrics(args.metrics_url)
         iso_lines = [l for l in m.splitlines() if l.startswith("ramjet_cache_isolation_requests_total") or l.startswith("ramjet_route_decisions_total")]
         res["metrics_excerpt"] = iso_lines

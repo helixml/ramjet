@@ -99,7 +99,7 @@ resolving across the rename.
 | `RJ_SHADOW_EVAL_TARGET_MODEL` | unset | Candidate model ID (in `RJ_UPSTREAM_MODELS`) for dark-launch background shadow evaluation. |
 | `RJ_SHADOW_EVAL_SAMPLE_RATE` | `0.0` | Fraction (`0.0..=1.0`) of eligible requests mirrored asynchronously to `RJ_SHADOW_EVAL_TARGET_MODEL` without delaying the caller. |
 | `RJ_SHADOW_EVAL_MAX_INFLIGHT` | `4` | Maximum concurrent dark-launch shadow requests (1–64). |
-| `RJ_MODEL_COMPACTION_ROUTES` | unset | Optional `source=target` model pairs (both in `RJ_UPSTREAM_MODELS`). Switches from `source` to `target` only on turn 1 / context compaction (`overlap == 0`), keeping warm mid-session turns pinned to their cached model. |
+| `RJ_MODEL_COMPACTION_ROUTES` | unset | Optional `source=target` model pairs (both in `RJ_UPSTREAM_MODELS`). Switches from `source` to `target` whenever the source model has zero cached prefix (`overlap == 0`: turn 1, context compaction resets, or cold eviction where a full prefill would already be paid), keeping warm mid-session turns pinned to their cached model. |
 | `RJ_AFFINITY` | `prefix` | `prefix` for locality/load scoring; `load` for the load-only baseline. |
 | `RJ_ROUTE_ALPHA` | `4` | Non-negative load penalty in the routing score. |
 | `RJ_ROUTE_CHUNK_BYTES` | `2048` | Bytes per approximate prefix fingerprint block. |
