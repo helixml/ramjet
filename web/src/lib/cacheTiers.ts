@@ -22,6 +22,14 @@ export interface CacheTierSummary {
   l1SharePct: number | null
   l2SharePct: number | null
   l3SharePct: number | null
+  /** Average host disk write rate in GB/hr across the window (NVMe endurance sizing). */
+  diskWriteGbPerHour?: number | null
+  /** Projected daily NVMe write volume in TB/day at the window's write rate. */
+  diskWriteTbPerDay?: number | null
+  /** Average empirical prefill share of request time (p in Little's Law). */
+  prefillSharePct?: number | null
+  /** Theoretical PD disaggregation decode interactivity multiplier 1/(1-p). */
+  pdDisaggGain?: number | null
 }
 
 const DEFAULT_STEP_MS = 5_000
@@ -107,7 +115,40 @@ export function summarizeFleetCacheTiers(points: Sample[]): CacheTierSummary {
     l2: sample.serving?.cache_l2_tps,
     l3: sample.serving?.cache_l3_tps,
   }))
-  return integrateCacheTiers(rows)
+  const base = integrateCacheTiers(rows)
+  let writeSum = 0
+  let writeCount = 0
+  let prefillSum = 0
+  let prefillCount = 0
+  for (const sample of points) {
+    const w = finiteNonNeg(sample.host?.disk_write_bps)
+    if (w != null) {
+      writeSum += w
+      writeCount += 1
+    }
+    const p = finiteNonNeg(sample.serving?.prefill_time_share_pct)
+    if (p != null) {
+      prefillSum += p
+      prefillCount += 1
+    }
+  }
+  const avgWriteBps = writeCount > 0 ? writeSum / writeCount : null
+  const diskWriteGbPerHour =
+    avgWriteBps != null ? (avgWriteBps * 3600) / 1e9 : null
+  const diskWriteTbPerDay =
+    diskWriteGbPerHour != null ? (diskWriteGbPerHour * 24) / 1000 : null
+  const prefillSharePct = prefillCount > 0 ? prefillSum / prefillCount : null
+  const pdDisaggGain =
+    prefillSharePct != null && prefillSharePct < 95
+      ? 1 / (1 - prefillSharePct / 100)
+      : null
+  return {
+    ...base,
+    diskWriteGbPerHour,
+    diskWriteTbPerDay,
+    prefillSharePct,
+    pdDisaggGain,
+  }
 }
 
 /** Per-engine L1 / L2 / L3 summaries keyed by engine endpoint URL. */

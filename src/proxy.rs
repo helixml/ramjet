@@ -29,8 +29,8 @@ use url::Url;
 use crate::{
     accounting::{Accounting, Admission, Outcome, RequestAccount},
     config::{
-        ApiProfile, Config, DsparkGuardMode, RankProbeScope, UpstreamAdmissionMode,
-        UpstreamApiProfile, WarmupAdmissionMode,
+        ApiProfile, CacheIsolationMode, Config, DsparkGuardMode, RankProbeScope,
+        UpstreamAdmissionMode, UpstreamApiProfile, WarmupAdmissionMode,
     },
     decision_state::{DecisionStateAffinity, StateRequest},
     dspark_guard::{
@@ -46,13 +46,14 @@ use crate::{
     },
     journal::{RouteAnnotations, RouteJournal},
     kv_consumer::SharedFencedInventory,
+    latency_model::{AdaptiveCostMode, LatencyModel},
     long_prompt_lane::{self, LongPromptLaneOutcome},
     long_session::{LongSessionGuard, LongSessionObservation, LongSessions},
     metrics::Metrics,
     prefix_single_flight::{
         FlightScope, PrefixSingleFlight, PrefixSingleFlightConfig, PrefixSingleFlightGuard,
     },
-    prepare::{PreparedRequest, RequestedModel},
+    prepare::{PreparedRequest, RequestedModel, rewrite_model_in_body},
     router::{Decision, LoadGuard, Router},
     session::OpaqueSession,
     session_affinity::SessionAffinity,
@@ -189,6 +190,14 @@ struct Inner {
     failing_open: AtomicBool,
     /// Ingress authentication and per-principal usage accounting.
     accounting: Arc<Accounting>,
+    /// Online per-upstream latency-gradient (GMSR/DLB) and error-folded cost model.
+    latency_model: LatencyModel,
+    /// Stable secret key used to derive opaque per-principal cache salts.
+    cache_salt_secret: [u8; 32],
+    /// Bounded concurrency permit pool for dark-launch shadow evaluations.
+    shadow_eval_sem: Arc<tokio::sync::Semaphore>,
+    /// Monotonic counter used for deterministic shadow-eval sampling.
+    shadow_eval_counter: AtomicU64,
 }
 
 /// Timestamp of the most recent completed response from one upstream, on the
@@ -727,10 +736,11 @@ struct RoutedLoad {
     guard: LoadGuard,
     inner: Arc<Inner>,
     upstream: usize,
+    inflight_at_dispatch: usize,
 }
 
 impl RoutedLoad {
-    fn publish(&self, (inflight, load): (usize, usize)) {
+    fn publish(&self, (inflight, load, prefill_tokens): (usize, usize, usize)) {
         let labels = [self.inner.upstream_labels[self.upstream].as_str()];
         self.inner
             .metrics
@@ -742,17 +752,28 @@ impl RoutedLoad {
             .upstream_load_units
             .with_label_values(&labels)
             .set(usize_to_f64(load));
+        self.inner
+            .metrics
+            .upstream_prefill_tokens_inflight
+            .with_label_values(&labels)
+            .set(usize_to_f64(prefill_tokens));
     }
 
     fn reduce_to(&mut self, units: usize) {
-        if let Some(counts) = self.guard.reduce_counts(units) {
+        if let Some(counts) = self.guard.reduce_counts_with_prefill(units) {
+            self.publish(counts);
+        }
+    }
+
+    fn release_prefill_tokens(&mut self) {
+        if let Some(counts) = self.guard.release_prefill_tokens() {
             self.publish(counts);
         }
     }
 }
 impl Drop for RoutedLoad {
     fn drop(&mut self) {
-        if let Some(counts) = self.guard.do_release() {
+        if let Some(counts) = self.guard.do_release_with_prefill() {
             self.publish(counts);
         }
     }
@@ -902,6 +923,9 @@ fn initialize_warmup_admission(config: &Config, metrics: &Metrics) -> Option<War
             consecutive_successes: config.upstream_warmup_consecutive_successes,
             stable_for: Duration::from_secs(
                 u64::try_from(config.upstream_warmup_stable_seconds).unwrap_or(u64::MAX),
+            ),
+            ramp_for: Duration::from_secs(
+                u64::try_from(config.upstream_warmup_ramp_seconds).unwrap_or(u64::MAX),
             ),
             replicas: config.upstreams.len(),
         })
@@ -1079,6 +1103,10 @@ impl Proxy {
                 .map(|upstream| upstream.as_str().trim_end_matches('/').to_owned())
                 .collect(),
         ));
+        let latency_model = LatencyModel::new(upstream_count, config.route_latency_model);
+        let cache_salt_secret = derive_cache_salt_secret(config.upstream_token.as_deref());
+        let shadow_eval_sem =
+            Arc::new(tokio::sync::Semaphore::new(config.shadow_eval.max_inflight));
         Ok(Self {
             inner: Arc::new(Inner {
                 upstream_labels: (0..upstream_count)
@@ -1105,6 +1133,10 @@ impl Proxy {
                 upstream_liveness,
                 failing_open: AtomicBool::new(false),
                 accounting,
+                latency_model,
+                cache_salt_secret,
+                shadow_eval_sem,
+                shadow_eval_counter: AtomicU64::new(0),
             }),
         })
     }
@@ -1468,13 +1500,51 @@ impl Proxy {
             self.inner
                 .tokenizer
                 .assign_canary(endpoint, prepare_tokenizer_body, opaque_session);
-        let prepared = PreparedRequest::with_model_aliases(
+        let cache_salt = match self.inner.config.cache_isolation_mode {
+            CacheIsolationMode::Off => {
+                self.inner
+                    .metrics
+                    .cache_isolation_requests
+                    .with_label_values(&["off"])
+                    .inc();
+                None
+            }
+            CacheIsolationMode::Principal
+                if account.principal.as_ref() == crate::accounting::PRINCIPAL_ANONYMOUS =>
+            {
+                self.inner
+                    .metrics
+                    .cache_isolation_requests
+                    .with_label_values(&["anonymous"])
+                    .inc();
+                None
+            }
+            CacheIsolationMode::Principal => {
+                let outcome = if self.inner.config.cache_isolation_inject_salt {
+                    "salted"
+                } else {
+                    "isolated"
+                };
+                self.inner
+                    .metrics
+                    .cache_isolation_requests
+                    .with_label_values(&[outcome])
+                    .inc();
+                Some(derive_principal_cache_salt(
+                    &self.inner.cache_salt_secret,
+                    &account.principal,
+                ))
+            }
+        };
+        let mut prepared = PreparedRequest::with_options(
             endpoint,
             raw_body,
             self.inner.config.max_tokens_strip,
             &self.inner.router,
             prepare_tokenizer_body,
             &self.inner.config.model_aliases,
+            cache_salt.as_deref(),
+            self.inner.config.cache_isolation_inject_salt,
         );
         if let RequestedModel::Named(model) = &prepared.requested_model {
             account.model = Some(model.clone());
@@ -1549,8 +1619,103 @@ impl Proxy {
         // horizon observation and the outcome must not come from a replica
         // this request can never be dispatched to. A mask with no eligible
         // upstream scores them all; `restrict_to` then rejects the request.
-        let (mut approximate_decision, speculation_profile, affinity_horizon) =
-            prepared.route_profiled(&self.inner.router, endpoint, decode_load_units, &eligible);
+        let ramp_fractions = self
+            .inner
+            .warmup_admission
+            .as_ref()
+            .map(|warmup| warmup.ramp_fractions(self.inner.origin.elapsed()))
+            .unwrap_or_default();
+        for (index, &frac) in ramp_fractions.iter().enumerate() {
+            self.inner
+                .metrics
+                .upstream_warmup_ramp_fraction
+                .with_label_values(&[self.upstream_label(index)])
+                .set(frac);
+        }
+        let adaptive_penalties =
+            if self.inner.config.route_latency_model.mode == AdaptiveCostMode::Off {
+                None
+            } else {
+                let inflight = self.inner.router.inflight_snapshot();
+                let snapshot = self.inner.latency_model.snapshot(&inflight, &eligible);
+                for (index, &err_rate) in snapshot.error_rate.iter().enumerate() {
+                    let label = self.upstream_label(index);
+                    self.inner
+                        .metrics
+                        .upstream_ewma_error_rate
+                        .with_label_values(&[label])
+                        .set(err_rate);
+                    if let Some(cost_s) = snapshot.marginal_cost_s[index] {
+                        self.inner
+                            .metrics
+                            .upstream_marginal_cost_seconds
+                            .with_label_values(&[label])
+                            .set(cost_s);
+                    }
+                }
+                Some(snapshot)
+            };
+        let (
+            mut approximate_decision,
+            mut speculation_profile,
+            mut affinity_horizon,
+            mut route_extras,
+        ) = prepared.route_profiled_with_runtime(
+            &self.inner.router,
+            endpoint,
+            decode_load_units,
+            &eligible,
+            &ramp_fractions,
+            adaptive_penalties.as_ref(),
+        );
+        // Cold-prefix / compaction-boundary model switch (Devin Fusion KV-economics
+        // pattern): only switch models when the source model holds zero cached prefix
+        // (`overlap_blocks == 0` — turn 1, context compaction resets, or cold eviction,
+        // where a full prefill would already be paid anyway), keeping warm mid-session
+        // turns pinned to their cached source model.
+        let mut configured_model = configured_model;
+        if let Some(src_model) = configured_model
+            && let Some(target_model) = self.inner.config.model_compaction_routes.get(src_model)
+        {
+            if approximate_decision.overlap_blocks == 0 {
+                if let Some(rewritten) = rewrite_model_in_body(&prepared.body, target_model) {
+                    prepared.body = rewritten;
+                    account.model = Some(target_model.clone());
+                    configured_model = Some(target_model.as_str());
+                    eligible = self
+                        .inner
+                        .config
+                        .upstream_api_profiles
+                        .iter()
+                        .zip(&self.inner.config.upstream_models)
+                        .map(|(profile, m)| *profile == requested_profile && m == target_model)
+                        .collect();
+                    let rerouted = prepared.route_profiled_with_runtime(
+                        &self.inner.router,
+                        endpoint,
+                        decode_load_units,
+                        &eligible,
+                        &ramp_fractions,
+                        adaptive_penalties.as_ref(),
+                    );
+                    approximate_decision = rerouted.0;
+                    speculation_profile = rerouted.1;
+                    affinity_horizon = rerouted.2;
+                    route_extras = rerouted.3;
+                    self.inner
+                        .metrics
+                        .model_compaction_routes
+                        .with_label_values(&["switched"])
+                        .inc();
+                }
+            } else {
+                self.inner
+                    .metrics
+                    .model_compaction_routes
+                    .with_label_values(&["kept_warm"])
+                    .inc();
+            }
+        }
         if !approximate_decision.restrict_to(&eligible) {
             self.record_error(
                 endpoint_label,
@@ -1694,6 +1859,40 @@ impl Proxy {
         self.observe_idle_drain_activity();
 
         self.record_decision(&decision);
+        if route_extras.saturation != crate::router::SaturationOutcome::Off
+            && let Some(&chosen) = decision.candidates.first()
+        {
+            self.inner
+                .metrics
+                .route_saturation
+                .with_label_values(&[self.upstream_label(chosen), route_extras.saturation.label()])
+                .inc();
+        }
+        if route_extras.p2c != crate::router::P2cOutcome::Off {
+            self.inner
+                .metrics
+                .route_p2c
+                .with_label_values(&[route_extras.p2c.label()])
+                .inc();
+        }
+        if route_extras.adaptive_cost != crate::router::AdaptiveCostOutcome::Off {
+            self.inner
+                .metrics
+                .route_adaptive_cost
+                .with_label_values(&[
+                    self.inner.config.route_latency_model.mode.label(),
+                    route_extras.adaptive_cost.label(),
+                ])
+                .inc();
+        }
+        self.maybe_spawn_shadow_eval(
+            endpoint,
+            configured_model,
+            &parts.method,
+            &parts.uri,
+            &parts.headers,
+            &body,
+        );
         self.record_long_prompt_lane(long_prompt_lane, &decision);
         self.record_long_session(long_session, &decision);
         let journal_sequence = self.inner.journal.start(
@@ -1800,7 +1999,21 @@ impl Proxy {
                         self.inner.config.upstream_dp_rank(candidate),
                     ));
             outbound = outbound.headers(filtered_headers(&parts.headers));
-            let Some(load) = self.acquire_for_dispatch(candidate, units, failing_open) else {
+            let candidate_prefill_tokens = decision
+                .candidate_state
+                .iter()
+                .find(|state| state.index == candidate)
+                .map_or(route_extras.estimated_prefill_tokens, |state| {
+                    self.inner
+                        .router
+                        .estimate_uncached_prefill_tokens(body.len(), state.overlap_blocks)
+                });
+            let Some(load) = self.acquire_for_dispatch_with_prefill(
+                candidate,
+                units,
+                candidate_prefill_tokens,
+                failing_open,
+            ) else {
                 failover_reason = failover_reason.or(Some("not_admitted"));
                 position += 1;
                 continue;
@@ -1835,6 +2048,7 @@ impl Proxy {
                     } else {
                         "status_503"
                     });
+                    self.inner.latency_model.record_error(candidate);
                     self.publish_upstream_health(candidate, false);
                     self.record_upstream_request(candidate, response.status());
                     drop(load);
@@ -1876,6 +2090,7 @@ impl Proxy {
                     let reason = upstream_error_reason(&error);
                     last_error = Some(reason);
                     failover_reason = Some(reason);
+                    self.inner.latency_model.record_error(candidate);
                     self.publish_upstream_health(candidate, false);
                     drop(load);
                     self.fail_over_from(
@@ -2085,6 +2300,11 @@ impl Proxy {
                                 // a colocated accounting analogue of the phase separation studied
                                 // by DistServe: https://arxiv.org/abs/2401.09670
                                 load_guard.reduce_to(decode_load_units);
+                            } else {
+                                // Even without legacy phase-aware load units, release the
+                                // uncapped prefill token reservation on the first streamed token
+                                // so `sticky_until_saturated` reflects true prefill queue depth.
+                                load_guard.release_prefill_tokens();
                             }
                         }
                     }
@@ -2109,6 +2329,7 @@ impl Proxy {
                 }
                 Err(error) => {
                     result = "upstream_read_error";
+                    self.inner.latency_model.record_error(upstream);
                     let reason = upstream_error_reason(&error);
                     self.inner
                         .metrics
@@ -2160,6 +2381,16 @@ impl Proxy {
                 self.inner
                     .router
                     .observe_served(upstream, &fingerprints, new_kv_tokens(&usage));
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let total_tokens = usage.prompt.unwrap_or(0.0).max(0.0) as u64
+                    + usage.completion.unwrap_or(0.0).max(0.0) as u64;
+                self.inner.latency_model.record_completion(
+                    upstream,
+                    load_guard.inflight_at_dispatch,
+                    first_token,
+                    started.elapsed(),
+                    total_tokens,
+                );
                 self.observe_long_session(
                     upstream,
                     &fingerprints,
@@ -2488,23 +2719,158 @@ impl Proxy {
         }
     }
 
-    fn acquire_for_dispatch(
+    fn acquire_for_dispatch_with_prefill(
         &self,
         upstream: usize,
         units: usize,
+        prefill_tokens: usize,
         failing_open: bool,
     ) -> Option<RoutedLoad> {
-        let (guard, counts) = self
-            .inner
-            .router
-            .acquire_gated(upstream, units, !failing_open)?;
+        let (guard, counts) = self.inner.router.acquire_gated_with_prefill(
+            upstream,
+            units,
+            prefill_tokens,
+            !failing_open,
+        )?;
         let load = RoutedLoad {
             guard,
             inner: Arc::clone(&self.inner),
             upstream,
+            inflight_at_dispatch: counts.0,
         };
         load.publish(counts);
         Some(load)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn maybe_spawn_shadow_eval(
+        &self,
+        endpoint: Endpoint,
+        source_model: Option<&str>,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &Bytes,
+    ) {
+        let cfg = &self.inner.config.shadow_eval;
+        if !cfg.enabled() || !endpoint.is_generation() {
+            return;
+        }
+        let Some(target_model) = cfg.target_model.as_deref() else {
+            return;
+        };
+        let Some(src) = source_model else {
+            return;
+        };
+        if src == target_model {
+            return;
+        }
+        // Deterministic fractional sampling using a golden-ratio Weyl sequence.
+        let seq = self
+            .inner
+            .shadow_eval_counter
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        #[allow(clippy::cast_precision_loss)]
+        let u = ((seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)) as f64) / (u64::MAX as f64);
+        if u >= cfg.sample_rate {
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.inner.shadow_eval_sem).try_acquire_owned() else {
+            self.inner
+                .metrics
+                .shadow_eval
+                .with_label_values(&[src, target_model, "shed_concurrency"])
+                .inc();
+            return;
+        };
+        let Some(shadow_body) = rewrite_model_in_body(body, target_model) else {
+            return;
+        };
+        let target_upstream = self
+            .inner
+            .config
+            .upstream_models
+            .iter()
+            .enumerate()
+            .find(|(idx, model)| {
+                model.as_str() == target_model
+                    && self.inner.router.state(*idx).is_some_and(|s| s.3)
+                    && !self.inner.router.drained(*idx)
+            })
+            .map(|(idx, _)| idx);
+        let Some(target_idx) = target_upstream else {
+            self.inner
+                .metrics
+                .shadow_eval
+                .with_label_values(&[src, target_model, "no_healthy_target"])
+                .inc();
+            return;
+        };
+        let url = upstream_url(&self.inner.config.upstreams[target_idx], uri);
+        let req_headers = filtered_headers(headers);
+        let method = method.clone();
+        let client = self.inner.client.clone();
+        let metrics = Arc::clone(&self.inner.metrics);
+        let src_owned = src.to_owned();
+        let target_owned = target_model.to_owned();
+        let dp_rank = self.inner.config.upstream_dp_rank(target_idx);
+        let est_prefill = self
+            .inner
+            .router
+            .estimate_uncached_prefill_tokens(shadow_body.len(), 0);
+        let Some(mut load_guard) =
+            self.acquire_for_dispatch_with_prefill(target_idx, 1, est_prefill, false)
+        else {
+            metrics
+                .shadow_eval
+                .with_label_values(&[&src_owned, &target_owned, "not_admitted"])
+                .inc();
+            return;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let started = Instant::now();
+            let outbound = client
+                .request(method, url)
+                .headers(req_headers)
+                .body(pin_dp_rank(&shadow_body, dp_rank));
+            match tokio::time::timeout(Duration::from_mins(1), outbound.send()).await {
+                Ok(Ok(mut resp)) => {
+                    let status = resp.status();
+                    let first = resp.chunk().await;
+                    load_guard.release_prefill_tokens();
+                    let ttft = started.elapsed().as_secs_f64();
+                    if status.is_success() && first.is_ok() {
+                        metrics
+                            .shadow_eval
+                            .with_label_values(&[&src_owned, &target_owned, "ok"])
+                            .inc();
+                        metrics
+                            .shadow_eval_ttft
+                            .with_label_values(&[&target_owned])
+                            .observe(ttft);
+                    } else {
+                        metrics
+                            .shadow_eval
+                            .with_label_values(&[&src_owned, &target_owned, "http_error"])
+                            .inc();
+                    }
+                }
+                Ok(Err(_)) => {
+                    metrics
+                        .shadow_eval
+                        .with_label_values(&[&src_owned, &target_owned, "transport_error"])
+                        .inc();
+                }
+                Err(_) => {
+                    metrics
+                        .shadow_eval
+                        .with_label_values(&[&src_owned, &target_owned, "timeout"])
+                        .inc();
+                }
+            }
+            drop(load_guard);
+        });
     }
 
     /// Publishes the horizon effect of one approximate decision. Observation
@@ -3622,11 +3988,26 @@ impl Proxy {
                 self.inner.tokenizer.invalidate_admission(upstream);
             }
         }
+        let probe_rtt = started.elapsed();
+        if healthy {
+            self.inner
+                .latency_model
+                .record_probe_rtt(upstream, probe_rtt);
+            if let Some(rtt_s) = self.inner.latency_model.probe_rtt_seconds(upstream) {
+                self.inner
+                    .metrics
+                    .upstream_probe_rtt_seconds
+                    .with_label_values(&[label])
+                    .set(rtt_s);
+            }
+        } else {
+            self.inner.latency_model.record_error(upstream);
+        }
         self.inner
             .metrics
             .upstream_probe_time
             .with_label_values(&[label])
-            .set(started.elapsed().as_secs_f64());
+            .set(probe_rtt.as_secs_f64());
     }
 
     async fn validate_probe_response(&self, upstream: usize, body: &Bytes) -> Option<&'static str> {
@@ -4223,6 +4604,38 @@ fn counter_ratio(numerator: u64, denominator: u64) -> f64 {
     } else {
         numerator as f64 / denominator as f64
     }
+}
+
+fn derive_cache_salt_secret(upstream_token: Option<&str>) -> [u8; 32] {
+    if let Some(token) = upstream_token {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ramjet-cache-salt-key-v1\0");
+        hasher.update(token.as_bytes());
+        return hasher.finalize().into();
+    }
+    let mut secret = [0_u8; 32];
+    if getrandom::fill(&mut secret).is_err() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ramjet-cache-salt-fallback-v1\0");
+        hasher.update(std::process::id().to_le_bytes());
+        secret = hasher.finalize().into();
+    }
+    secret
+}
+
+fn derive_principal_cache_salt(secret: &[u8; 32], principal: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ramjet-principal-cache-salt-v1\0");
+    hasher.update(secret);
+    hasher.update(b"\0");
+    hasher.update(principal.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn unix_seconds() -> f64 {

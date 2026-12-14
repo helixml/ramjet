@@ -6,7 +6,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     affinity_horizon::AffinityHorizonObservation,
-    router::{Decision, Router, SpeculationPreference, SpeculationRouteObservation},
+    latency_model::AdaptivePenalties,
+    router::{Decision, RouteExtras, Router, SpeculationPreference, SpeculationRouteObservation},
     shims::{Endpoint, sanitize_object},
 };
 
@@ -266,6 +267,29 @@ impl PreparedRequest {
         prepare_tokenizer_body: bool,
         aliases: &BTreeMap<String, String>,
     ) -> Self {
+        Self::with_options(
+            endpoint,
+            raw,
+            threshold,
+            router,
+            prepare_tokenizer_body,
+            aliases,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_options(
+        endpoint: Endpoint,
+        raw: Bytes,
+        threshold: i64,
+        router: &Router,
+        prepare_tokenizer_body: bool,
+        aliases: &BTreeMap<String, String>,
+        cache_salt: Option<&str>,
+        inject_cache_salt: bool,
+    ) -> Self {
         let parsed = serde_json::from_slice::<Value>(&raw).ok();
         let (body, object, output_limit, requested_model) = match parsed {
             Some(Value::Object(mut object)) => {
@@ -276,6 +300,17 @@ impl PreparedRequest {
                 let alias_changed = alias_target.is_some();
                 if let Some(target) = alias_target {
                     object.insert("model".to_owned(), Value::String(target.clone()));
+                }
+                let mut salt_changed = false;
+                if inject_cache_salt
+                    && matches!(
+                        endpoint,
+                        Endpoint::Chat | Endpoint::Completions | Endpoint::Responses
+                    )
+                    && let Some(salt) = cache_salt
+                {
+                    object.insert("cache_salt".to_owned(), Value::String(salt.to_owned()));
+                    salt_changed = true;
                 }
                 let requested_model = match object.get("model") {
                     None | Some(Value::Null) => RequestedModel::Missing,
@@ -301,7 +336,7 @@ impl PreparedRequest {
                     had_max_completion_tokens,
                     stream_mode,
                 );
-                let body = if changed || alias_changed {
+                let body = if changed || alias_changed || salt_changed {
                     serde_json::to_vec(&object).map(Bytes::from).unwrap_or(raw)
                 } else {
                     raw
@@ -315,7 +350,11 @@ impl PreparedRequest {
                 RequestedModel::Invalid,
             ),
         };
-        let fingerprints = router.fingerprints_preparsed(&body, object.as_ref());
+        let fingerprints = router.fingerprints_preparsed_with_salt(
+            &body,
+            object.as_ref(),
+            cache_salt.map(str::as_bytes),
+        );
         let tokenizer_body = prepare_tokenizer_body
             .then(|| object.and_then(|object| tokenization_body(endpoint, object)))
             .flatten()
@@ -335,25 +374,42 @@ impl PreparedRequest {
     }
 
     #[must_use]
-    pub(crate) fn route_profiled(
+    pub(crate) fn route_profiled_with_runtime(
         &self,
         router: &Router,
         endpoint: Endpoint,
         load_floor: usize,
         eligible: &[bool],
+        ramp_fractions: &[f64],
+        adaptive: Option<&AdaptivePenalties>,
     ) -> (
         Decision,
         SpeculationRouteObservation,
         AffinityHorizonObservation,
+        RouteExtras,
     ) {
-        router.route_prepared_profiled_with_load_floor(
+        router.route_eligible_with_runtime(
             self.body.len(),
             &self.fingerprints,
             load_floor,
             self.output_limit.speculation_preference(endpoint),
             eligible,
+            ramp_fractions,
+            adaptive,
+            std::time::Instant::now(),
         )
     }
+}
+
+/// Rewrites the top-level `"model"` field in a JSON request body (used by
+/// compaction-boundary model routing and dark-launch shadow evaluation).
+#[must_use]
+pub(crate) fn rewrite_model_in_body(raw: &Bytes, target_model: &str) -> Option<Bytes> {
+    let Value::Object(mut object) = serde_json::from_slice::<Value>(raw).ok()? else {
+        return None;
+    };
+    object.insert("model".to_owned(), Value::String(target_model.to_owned()));
+    serde_json::to_vec(&object).ok().map(Bytes::from)
 }
 
 fn tokenization_body(endpoint: Endpoint, object: Map<String, Value>) -> Option<Vec<u8>> {
@@ -963,5 +1019,45 @@ mod tests {
             crate::model::request_class(qwen4, &payload).unwrap(),
             "thinking_disabled"
         );
+    }
+
+    #[test]
+    fn cache_salt_injection_overrides_client_salt_and_isolates_fingerprints() {
+        let router = router();
+        let raw = Bytes::from_static(
+            br#"{"model":"m","cache_salt":"attacker","messages":[{"role":"user","content":"hello world prefix"}]}"#,
+        );
+        let a = PreparedRequest::with_options(
+            Endpoint::Chat,
+            raw.clone(),
+            100_000,
+            &router,
+            false,
+            &BTreeMap::new(),
+            Some("derived-salt-a"),
+            true,
+        );
+        let b = PreparedRequest::with_options(
+            Endpoint::Chat,
+            raw,
+            100_000,
+            &router,
+            false,
+            &BTreeMap::new(),
+            Some("derived-salt-b"),
+            true,
+        );
+        let parsed_a: Value = serde_json::from_slice(&a.body).unwrap();
+        assert_eq!(parsed_a["cache_salt"], "derived-salt-a");
+        assert_ne!(a.fingerprints, b.fingerprints);
+    }
+
+    #[test]
+    fn rewrite_model_in_body_updates_model_cleanly() {
+        let raw =
+            Bytes::from_static(br#"{"model":"small","messages":[{"role":"user","content":"hi"}]}"#);
+        let rewritten = rewrite_model_in_body(&raw, "large").unwrap();
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["model"], "large");
     }
 }

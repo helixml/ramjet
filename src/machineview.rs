@@ -477,6 +477,13 @@ pub struct ServingSample {
     /// Fleet-wide cached prompt tokens/sec served from L3 (`NVMe` / storage `HiCache`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_l3_tps: Option<f64>,
+    /// Empirical prefill share of request duration (`TTFT / duration * 100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_time_share_pct: Option<f64>,
+    /// Little's Law theoretical decode interactivity multiplier under PD
+    /// disaggregation (`1 / (1 - p)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pd_disagg_gain: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstreams: Vec<UpstreamSample>,
 }
@@ -1339,6 +1346,8 @@ fn merge_samples(bucket: &[&Sample]) -> Sample {
                 cache_l1_tps: mean(entries.iter().map(|e| e.cache_l1_tps)),
                 cache_l2_tps: mean(entries.iter().map(|e| e.cache_l2_tps)),
                 cache_l3_tps: mean(entries.iter().map(|e| e.cache_l3_tps)),
+                prefill_time_share_pct: mean(entries.iter().map(|e| e.prefill_time_share_pct)),
+                pd_disagg_gain: mean(entries.iter().map(|e| e.pd_disagg_gain)),
                 upstreams,
             }
         });
@@ -1466,6 +1475,18 @@ pub fn build_serving_sample(
                 }),
         })
         .collect();
+    let ttft_sum_rate = metric_sum(map, "ramjet_ttft_seconds_sum")
+        .and_then(|value| rates.rate("self.ttft_sum", t_ms, value));
+    let dur_sum_rate = metric_sum(map, "ramjet_request_duration_seconds_sum")
+        .and_then(|value| rates.rate("self.duration_sum", t_ms, value));
+    let (prefill_time_share_pct, pd_disagg_gain) = match (ttft_sum_rate, dur_sum_rate) {
+        (Some(ttft_r), Some(dur_r)) if dur_r > 0.0 && ttft_r >= 0.0 => {
+            let p = (ttft_r / dur_r).clamp(0.0, 1.0);
+            let gain = (p < 0.95).then_some(1.0 / (1.0 - p));
+            (Some(p * 100.0), gain)
+        }
+        _ => (None, None),
+    };
     ServingSample {
         inflight: metric_sum(map, "ramjet_requests_inflight"),
         requests_per_second,
@@ -1484,6 +1505,8 @@ pub fn build_serving_sample(
         cache_l1_tps: None,
         cache_l2_tps: None,
         cache_l3_tps: None,
+        prefill_time_share_pct,
+        pd_disagg_gain,
         upstreams,
     }
 }
@@ -1873,6 +1896,7 @@ fn recount_requests_from_models(tokens: &mut [TokenBucket], model_tokens: &[Mode
 /// One published frame. `serving` frames come from the proxy's own registry
 /// on the fast interval; `sample` frames are the full network-scraped sample
 /// the ring stores, and arrive on the much slower sampling interval.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum StreamFrame<'a> {
@@ -3773,5 +3797,27 @@ mod tests {
         assert_eq!(gpus[0].util_pct, None);
         assert_eq!(gpus[0].throttle_sw_power, Some(1.0));
         assert_eq!(gpus[0].fan_pct, Some(0.0));
+    }
+
+    #[test]
+    fn serving_sample_computes_prefill_time_share_and_pd_disagg_gain() {
+        let mut rates = RateTracker::default();
+        let mut histograms = HistogramWindows::default();
+        let base = parse_prometheus_text(
+            "ramjet_ttft_seconds_sum{endpoint=\"chat\"} 10.0\n\
+             ramjet_request_duration_seconds_sum{endpoint=\"chat\"} 20.0\n",
+        );
+        let first = build_serving_sample(&base, 1_000, &mut rates, &mut histograms);
+        assert_eq!(first.prefill_time_share_pct, None);
+        assert_eq!(first.pd_disagg_gain, None);
+
+        // Next tick: +5s TTFT out of +10s total duration => p = 50%, PD disagg gain = 1/(1-0.5) = 2.0x.
+        let next = parse_prometheus_text(
+            "ramjet_ttft_seconds_sum{endpoint=\"chat\"} 15.0\n\
+             ramjet_request_duration_seconds_sum{endpoint=\"chat\"} 30.0\n",
+        );
+        let second = build_serving_sample(&next, 6_000, &mut rates, &mut histograms);
+        assert!((second.prefill_time_share_pct.unwrap() - 50.0).abs() < 1e-6);
+        assert!((second.pd_disagg_gain.unwrap() - 2.0).abs() < 1e-6);
     }
 }

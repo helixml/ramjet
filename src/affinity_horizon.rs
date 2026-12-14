@@ -82,11 +82,18 @@ impl AffinityHorizonSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AffinityHorizonConfig {
     pub mode: AffinityHorizonMode,
     /// Present whenever the mode is not `Off`.
     pub source: Option<AffinityHorizonSource>,
+    /// Optional L3 `NVMe` KV cache capacity per replica (for `fill` source).
+    /// Blocks evicted from L1 GPU HBM but still within L3 capacity keep
+    /// discounted affinity (`l3_affinity_weight`) instead of dropping to zero.
+    pub l3_capacity_tokens: Vec<Option<u64>>,
+    /// Fractional affinity credit (`0.0..=1.0`) for blocks resident in L3
+    /// `NVMe` after L1 HBM eviction. Default `0.5`.
+    pub l3_affinity_weight: f64,
 }
 
 impl AffinityHorizonConfig {
@@ -95,6 +102,8 @@ impl AffinityHorizonConfig {
         Self {
             mode: AffinityHorizonMode::Off,
             source: None,
+            l3_capacity_tokens: Vec::new(),
+            l3_affinity_weight: 0.5,
         }
     }
 
@@ -136,9 +145,24 @@ impl AffinityHorizonConfig {
             }
         }
     }
+    /// One optional L3 fill estimator per upstream; `Unbounded` when no L3
+    /// capacity is configured for that upstream.
+    #[must_use]
+    pub fn l3_estimators(&self, upstreams: usize) -> Vec<Option<FillHorizon>> {
+        if self.mode == AffinityHorizonMode::Off || self.l3_capacity_tokens.is_empty() {
+            return vec![None; upstreams];
+        }
+        (0..upstreams)
+            .map(|idx| {
+                self.l3_capacity_tokens
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .map(FillHorizon::new)
+            })
+            .collect()
+    }
 }
-
-/// Per-replica eviction-horizon estimate.
 #[derive(Clone, Debug)]
 pub enum HorizonEstimator {
     /// No eviction is modelled; every served block stays creditable.
@@ -350,27 +374,55 @@ impl AffinityHorizonObservation {
 pub struct Locality {
     /// Leading blocks present in the index regardless of age.
     pub raw_overlap: usize,
-    /// Leading blocks present and no older than the horizon.
+    /// Leading blocks present and no older than the L1 horizon.
     pub fresh_overlap: usize,
+    /// Additional leading blocks older than L1 horizon but still within L3
+    /// `NVMe` fill horizon.
+    pub l3_overlap: usize,
     /// Run-length `[blocks, age_ms]` over the raw overlap, oldest last.
     pub ages: Vec<[u64; 2]>,
     /// Horizon applied, in milliseconds; `None` when unbounded.
     pub horizon_ms: Option<u64>,
 }
 
+/// State of the optional L3 (`NVMe`) fill horizon during a locality walk.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum L3Horizon {
+    /// No L3 tier is configured for this replica.
+    #[default]
+    Disabled,
+    /// L3 tier is configured and has not yet filled to capacity, so all
+    /// served blocks evicted from L1 remain resident in L3.
+    Unbounded,
+    /// L3 tier has reached capacity; blocks no older than this age remain in L3.
+    Bounded(Duration),
+}
+
 impl Locality {
     /// Walk `fingerprints` against a lookup of last-served instants.
     pub fn walk<'a>(
         fingerprints: impl IntoIterator<Item = &'a u64>,
-        mut last_served: impl FnMut(&u64) -> Option<Instant>,
+        last_served: impl FnMut(&u64) -> Option<Instant>,
         horizon: Option<Duration>,
         now: Instant,
     ) -> Self {
+        Self::walk_tiered(fingerprints, last_served, horizon, L3Horizon::Disabled, now)
+    }
+
+    /// Two-tier walk supporting both L1 (GPU HBM) and L3 (`NVMe`) horizons.
+    pub fn walk_tiered<'a>(
+        fingerprints: impl IntoIterator<Item = &'a u64>,
+        mut last_served: impl FnMut(&u64) -> Option<Instant>,
+        l1_horizon: Option<Duration>,
+        l3_horizon: L3Horizon,
+        now: Instant,
+    ) -> Self {
         let mut locality = Self {
-            horizon_ms: horizon.map(millis),
+            horizon_ms: l1_horizon.map(millis),
             ..Self::default()
         };
-        let mut fresh_done = false;
+        let mut l1_done = false;
+        let mut l3_done = l3_horizon == L3Horizon::Disabled;
         for fingerprint in fingerprints {
             let Some(seen) = last_served(fingerprint) else {
                 break;
@@ -386,18 +438,53 @@ impl Locality {
                     }
                 }
             }
-            if !fresh_done && horizon.is_none_or(|horizon| age <= horizon) {
+            if !l1_done && l1_horizon.is_none_or(|horizon| age <= horizon) {
                 locality.fresh_overlap += 1;
             } else {
-                fresh_done = true;
+                l1_done = true;
+                let in_l3 = match l3_horizon {
+                    L3Horizon::Disabled => false,
+                    L3Horizon::Unbounded => true,
+                    L3Horizon::Bounded(horizon) => age <= horizon,
+                };
+                if !l3_done && in_l3 {
+                    locality.l3_overlap += 1;
+                } else {
+                    l3_done = true;
+                }
             }
         }
         locality
     }
 
+    /// Effective fresh overlap including discounted L3 `NVMe` blocks.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn effective_fresh_overlap(&self, l3_weight: f64) -> usize {
+        if self.l3_overlap == 0 || l3_weight <= 0.0 {
+            return self.fresh_overlap;
+        }
+        let l3_credit = ((self.l3_overlap as f64) * l3_weight.clamp(0.0, 1.0)).round() as usize;
+        self.fresh_overlap.saturating_add(l3_credit)
+    }
+
+    /// Blocks evicted past the L1 horizon (preserves `fresh_overlap + stale_blocks == raw_overlap`).
     #[must_use]
     pub const fn stale_blocks(&self) -> usize {
         self.raw_overlap.saturating_sub(self.fresh_overlap)
+    }
+
+    /// Blocks uncredited after applying the optional L3 discount so that
+    /// `effective_fresh_overlap(w) + stale_blocks_weighted(w) == raw_overlap`
+    /// holds identically for route-journal replay reconstruction.
+    #[must_use]
+    pub fn stale_blocks_weighted(&self, l3_weight: f64) -> usize {
+        self.raw_overlap
+            .saturating_sub(self.effective_fresh_overlap(l3_weight))
     }
 }
 
@@ -601,6 +688,7 @@ mod tests {
         let stat = AffinityHorizonConfig {
             mode: AffinityHorizonMode::Observe,
             source: Some(AffinityHorizonSource::Static { seconds: 90 }),
+            ..AffinityHorizonConfig::off()
         }
         .estimators(3);
         assert!(stat.iter().all(|e| e.horizon(now) == Some(secs(90))));
@@ -610,6 +698,7 @@ mod tests {
             source: Some(AffinityHorizonSource::Fill {
                 capacity_tokens: vec![Some(10), Some(20), None],
             }),
+            ..AffinityHorizonConfig::off()
         }
         .estimators(3);
         for estimator in &mut fill {
@@ -630,8 +719,41 @@ mod tests {
             source: Some(AffinityHorizonSource::Fill {
                 capacity_tokens: vec![Some(10)],
             }),
+            ..AffinityHorizonConfig::off()
         }
         .estimators(2);
+    }
+
+    #[test]
+    fn locality_walk_tiered_credits_l3_blocks_with_discount() {
+        let now = Instant::now();
+        let mut seen = HashMap::new();
+        for fp in 1..=4_u64 {
+            seen.insert(fp, now.checked_sub(secs(5)).unwrap());
+        }
+        for fp in 5..=10_u64 {
+            seen.insert(fp, now.checked_sub(secs(120)).unwrap());
+        }
+        for fp in 11..=12_u64 {
+            seen.insert(fp, now.checked_sub(secs(900)).unwrap());
+        }
+        let chain: Vec<u64> = (1..=12).collect();
+        let lookup = |fp: &u64| seen.get(fp).copied();
+        let loc = Locality::walk_tiered(
+            &chain,
+            lookup,
+            Some(secs(30)),
+            L3Horizon::Bounded(secs(300)),
+            now,
+        );
+        assert_eq!(loc.raw_overlap, 12);
+        assert_eq!(loc.fresh_overlap, 4);
+        assert_eq!(loc.l3_overlap, 6);
+        assert_eq!(loc.stale_blocks(), 8);
+        assert_eq!(loc.effective_fresh_overlap(0.5), 7); // 4 + 6*0.5
+        assert_eq!(loc.stale_blocks_weighted(0.5), 5); // 7 + 5 == 12 (raw_overlap)
+        assert_eq!(loc.effective_fresh_overlap(0.0), 4);
+        assert_eq!(loc.stale_blocks_weighted(0.0), 8);
     }
 
     #[test]

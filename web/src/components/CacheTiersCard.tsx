@@ -206,6 +206,32 @@ export function CacheTiersCard({
                   )}
                 </div>
               ) : null}
+              {summary.diskWriteGbPerHour != null || summary.prefillSharePct != null ? (
+                <div className="text-muted-foreground flex flex-wrap items-center justify-between gap-2 pt-0.5 font-mono text-[11px] tabular-nums">
+                  {summary.diskWriteGbPerHour != null ? (
+                    <span title="Host disk write burn (NVMe KV pools are endurance-bounded in TB written)">
+                      NVMe write:{" "}
+                      <span className="text-foreground font-medium">
+                        {summary.diskWriteGbPerHour.toFixed(1)} GB/hr
+                      </span>
+                      {summary.diskWriteTbPerDay != null
+                        ? ` (${summary.diskWriteTbPerDay.toFixed(2)} TB/d)`
+                        : ""}
+                    </span>
+                  ) : null}
+                  {summary.prefillSharePct != null ? (
+                    <span title="Little's Law prefill time-sharing fraction p; theoretical PD disaggregation interactivity gain is 1/(1-p)">
+                      Prefill share:{" "}
+                      <span className="text-foreground font-medium">
+                        {summary.prefillSharePct.toFixed(0)}%
+                      </span>
+                      {summary.pdDisaggGain != null
+                        ? ` · PD disagg ${summary.pdDisaggGain.toFixed(2)}×`
+                        : ""}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
 
             {hasData ? (

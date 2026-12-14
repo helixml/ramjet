@@ -17,7 +17,7 @@ use ramjet::{
     machineview,
     metrics::Metrics,
     proxy::Proxy,
-    router::{Router as LocalityRouter, RouterConfig},
+    router::{Router as LocalityRouter, RouterConfig, RouterExtensions},
     snapshot_route::SnapshotRouteConsumers,
     ui_auth::UiAuth,
 };
@@ -35,23 +35,32 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env().context("invalid ramjet configuration")?;
     let registry = Arc::new(Registry::new());
     let metrics = Arc::new(Metrics::new(&registry).context("register metrics")?);
-    let routing = Arc::new(LocalityRouter::new(RouterConfig {
-        upstreams: config.upstreams.clone(),
-        alpha: config.route_alpha,
-        chunk_bytes: config.route_chunk_bytes,
-        max_prefix_bytes: config.route_max_prefix_bytes,
-        max_overlap_blocks: config.route_max_overlap_blocks,
-        index_capacity: config.route_index_capacity,
-        load_unit_bytes: config.route_load_unit_bytes,
-        max_load_units: config.route_max_load_units,
-        projected_load: config.route_projected_load,
-        speculation_mode: config.route_speculation_mode,
-        speculation_profiles: config.route_speculation_profiles.clone(),
-        affinity: config.affinity,
-        affinity_horizon: config.route_affinity_horizon.clone(),
-        affinity_basis: config.route_affinity_basis,
-        affinity_groups: config.route_affinity_groups(),
-    }));
+    let routing = Arc::new(LocalityRouter::with_extensions(
+        RouterConfig {
+            upstreams: config.upstreams.clone(),
+            alpha: config.route_alpha,
+            chunk_bytes: config.route_chunk_bytes,
+            max_prefix_bytes: config.route_max_prefix_bytes,
+            max_overlap_blocks: config.route_max_overlap_blocks,
+            index_capacity: config.route_index_capacity,
+            load_unit_bytes: config.route_load_unit_bytes,
+            max_load_units: config.route_max_load_units,
+            projected_load: config.route_projected_load,
+            speculation_mode: config.route_speculation_mode,
+            speculation_profiles: config.route_speculation_profiles.clone(),
+            affinity: config.affinity,
+            affinity_horizon: config.route_affinity_horizon.clone(),
+            affinity_basis: config.route_affinity_basis,
+            affinity_groups: config.route_affinity_groups(),
+        },
+        RouterExtensions {
+            route_policy: config.route_policy,
+            saturation: config.route_saturation.clone(),
+            cold_picker: config.route_cold_picker,
+            warmup_ramp_load_units: config.upstream_warmup_ramp_load_units,
+            adaptive_cost_mode: config.route_latency_model.mode,
+        },
+    ));
     let client = ramjet::proxy::upstream_client(&config).context("build upstream client")?;
     let (shutdown_tx, _) = broadcast::channel::<()>(1);
     let snapshot_consumers = SnapshotRouteConsumers::start(&config, &metrics)

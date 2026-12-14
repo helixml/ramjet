@@ -14,10 +14,135 @@ use url::Url;
 use crate::{
     affinity_horizon::{
         AffinityHorizonConfig, AffinityHorizonMode, AffinityHorizonObservation,
-        AffinityHorizonOutcome, HorizonEstimator, Locality,
+        AffinityHorizonOutcome, FillHorizon, HorizonEstimator, L3Horizon, Locality,
     },
-    config::{Affinity, AffinityBasis, SpeculationProfile, SpeculationRouteMode},
+    config::{
+        Affinity, AffinityBasis, ColdPicker, RoutePolicy, SaturationBottleneck, SaturationConfig,
+        SpeculationProfile, SpeculationRouteMode,
+    },
+    latency_model::{AdaptiveCostMode, AdaptivePenalties},
 };
+
+/// Optional routing extensions introduced beyond the base `RouterConfig`
+/// contract. Defaults preserve legacy linear, binary-warmup, least-load
+/// behavior identically.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouterExtensions {
+    pub route_policy: RoutePolicy,
+    pub saturation: SaturationConfig,
+    pub cold_picker: ColdPicker,
+    pub warmup_ramp_load_units: usize,
+    pub adaptive_cost_mode: AdaptiveCostMode,
+}
+
+impl Default for RouterExtensions {
+    fn default() -> Self {
+        Self {
+            route_policy: RoutePolicy::Linear,
+            saturation: SaturationConfig::default(),
+            cold_picker: ColdPicker::LeastLoad,
+            warmup_ramp_load_units: 8,
+            adaptive_cost_mode: AdaptiveCostMode::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaturationOutcome {
+    Off,
+    Sticky,
+    SaturatedSpillover,
+    Cold,
+}
+
+impl SaturationOutcome {
+    pub const ALL: [Self; 4] = [
+        Self::Off,
+        Self::Sticky,
+        Self::SaturatedSpillover,
+        Self::Cold,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Sticky => "sticky",
+            Self::SaturatedSpillover => "saturated_spillover",
+            Self::Cold => "cold",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum P2cOutcome {
+    Off,
+    SkippedWarm,
+    SkippedSmallFleet,
+    Selected,
+}
+
+impl P2cOutcome {
+    pub const ALL: [Self; 4] = [
+        Self::Off,
+        Self::SkippedWarm,
+        Self::SkippedSmallFleet,
+        Self::Selected,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::SkippedWarm => "skipped_warm",
+            Self::SkippedSmallFleet => "skipped_small_fleet",
+            Self::Selected => "selected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdaptiveCostOutcome {
+    Off,
+    Unchanged,
+    WouldMove,
+    Moved,
+}
+
+impl AdaptiveCostOutcome {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Unchanged, Self::WouldMove, Self::Moved];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Unchanged => "unchanged",
+            Self::WouldMove => "would_move",
+            Self::Moved => "moved",
+        }
+    }
+}
+
+/// Telemetry summary of the extended routing stages on one request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteExtras {
+    pub saturation: SaturationOutcome,
+    pub p2c: P2cOutcome,
+    pub adaptive_cost: AdaptiveCostOutcome,
+    /// Estimated uncached prefill tokens for the chosen primary candidate.
+    pub estimated_prefill_tokens: usize,
+}
+
+impl Default for RouteExtras {
+    fn default() -> Self {
+        Self {
+            saturation: SaturationOutcome::Off,
+            p2c: P2cOutcome::Off,
+            adaptive_cost: AdaptiveCostOutcome::Off,
+            estimated_prefill_tokens: 0,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct RouterConfig {
@@ -378,8 +503,14 @@ struct UpstreamState {
     /// Fingerprint to the instant its last successful response completed.
     lru: LruCache<u64, Instant>,
     horizon: HorizonEstimator,
+    /// Optional L3 `NVMe` fill horizon; blocks evicted from L1 but still inside
+    /// L3 earn discounted affinity credit.
+    l3_horizon: Option<FillHorizon>,
     inflight: usize,
     load: usize,
+    /// Uncapped estimated uncached prefill tokens currently in flight.
+    /// Released at the first generated streaming token (or on completion).
+    prefill_tokens_inflight: usize,
     healthy: bool,
     /// Withheld from routing by the idle-drain policy. Kept separate from
     /// `healthy` so a parked replica is never confused with a failing one:
@@ -400,6 +531,19 @@ impl UpstreamState {
 struct Inner {
     states: Vec<UpstreamState>,
     rr: usize,
+    /// Fast xorshift64 PRNG state for Power-of-Two Choices sampling.
+    rng: u64,
+}
+
+impl Inner {
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -411,6 +555,11 @@ struct Score {
     affinity: usize,
     load: usize,
     request_load: usize,
+    /// Estimated uncached prefill tokens this request would add to this candidate.
+    request_prefill_tokens: usize,
+    /// Whether this candidate qualifies as warm and unsaturated under
+    /// `StickyUntilSaturated`.
+    sticky_eligible: bool,
     weighted: f64,
     healthy: bool,
     stale: usize,
@@ -664,6 +813,7 @@ fn decision_from_scores(
 
 pub struct Router {
     config: RouterConfig,
+    extensions: RouterExtensions,
     load_estimator: RequestLoadEstimator,
     inner: Mutex<Inner>,
 }
@@ -676,6 +826,17 @@ impl Router {
     /// Panics if there are no upstreams or the configured index capacity is zero.
     #[must_use]
     pub fn new(config: RouterConfig) -> Self {
+        Self::with_extensions(config, RouterExtensions::default())
+    }
+
+    /// Creates a router with explicit extended routing policies (saturation
+    /// spillover, P2C cold picker, gradual warmup ramp, and adaptive cost).
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are no upstreams or the configured index capacity is zero.
+    #[must_use]
+    pub fn with_extensions(config: RouterConfig, extensions: RouterExtensions) -> Self {
         assert!(!config.upstreams.is_empty(), "router needs an upstream");
         assert_eq!(
             config.speculation_profiles.len(),
@@ -689,28 +850,43 @@ impl Router {
         );
         let capacity = NonZeroUsize::new(config.index_capacity).expect("positive index capacity");
         let load_estimator = RequestLoadEstimator::from_router_config(&config);
-        let states = config
+        let l1_estimators = config.affinity_horizon.estimators(config.upstreams.len());
+        let l3_estimators = config
             .affinity_horizon
-            .estimators(config.upstreams.len())
+            .l3_estimators(config.upstreams.len());
+        let states = l1_estimators
             .into_iter()
-            .map(|horizon| UpstreamState {
+            .zip(l3_estimators)
+            .map(|(horizon, l3_horizon)| UpstreamState {
                 lru: LruCache::new(capacity),
                 horizon,
+                l3_horizon,
                 inflight: 0,
                 load: 0,
+                prefill_tokens_inflight: 0,
                 healthy: true,
                 drained: false,
             })
             .collect();
         Self {
             config,
+            extensions,
             load_estimator,
-            inner: Mutex::new(Inner { states, rr: 0 }),
+            inner: Mutex::new(Inner {
+                states,
+                rr: 0,
+                rng: 0x9e37_79b9_7f4a_7c15,
+            }),
         }
     }
 
     pub fn config(&self) -> &RouterConfig {
         &self.config
+    }
+
+    #[must_use]
+    pub fn extensions(&self) -> &RouterExtensions {
+        &self.extensions
     }
 
     pub fn fingerprints(&self, body: &[u8]) -> Vec<u64> {
@@ -760,9 +936,22 @@ impl Router {
         body: &[u8],
         object: Option<&Map<String, Value>>,
     ) -> Vec<u64> {
-        chain_fingerprints(
+        self.fingerprints_preparsed_with_salt(body, object, None)
+    }
+
+    /// Computes chain fingerprints optionally seeded by an opaque tenant salt
+    /// so different principals never share prefix routing affinity.
+    pub(crate) fn fingerprints_preparsed_with_salt(
+        &self,
+        body: &[u8],
+        object: Option<&Map<String, Value>>,
+        salt: Option<&[u8]>,
+    ) -> Vec<u64> {
+        let seed = salt.map_or(0_u64, fnv1a_salt_seed);
+        chain_fingerprints_seeded(
             &canonical_prompt(body, object, self.config.max_prefix_bytes),
             self.config.chunk_bytes,
+            seed,
         )
     }
 
@@ -850,6 +1039,7 @@ impl Router {
     /// computed from them: the speculation baseline, the horizon observation,
     /// the outcome, and the peer group a basis is measured against. A mask of
     /// the wrong length, or one with no eligible upstream, admits every one.
+    #[cfg(test)]
     pub(crate) fn route_prepared_profiled_with_load_floor(
         &self,
         body_bytes: usize,
@@ -886,9 +1076,47 @@ impl Router {
         SpeculationRouteObservation,
         AffinityHorizonObservation,
     ) {
+        let (decision, spec, horizon, _) = self.route_eligible_with_runtime(
+            body_bytes,
+            fingerprints,
+            load_floor,
+            preference,
+            eligible,
+            &[],
+            None,
+            now,
+        );
+        (decision, spec, horizon)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub(crate) fn route_eligible_with_runtime(
+        &self,
+        body_bytes: usize,
+        fingerprints: &[u64],
+        load_floor: usize,
+        preference: SpeculationPreference,
+        eligible: &[bool],
+        ramp_fractions: &[f64],
+        adaptive: Option<&AdaptivePenalties>,
+        now: Instant,
+    ) -> (
+        Decision,
+        SpeculationRouteObservation,
+        AffinityHorizonObservation,
+        RouteExtras,
+    ) {
         let mut inner = self.inner.lock();
         inner.rr = inner.rr.wrapping_add(1);
         let rotation = inner.rr % inner.states.len();
+        let rand_a = inner.next_rand();
+        let rand_b = inner.next_rand();
         let eligible = if eligible.len() == inner.states.len() && eligible.contains(&true) {
             eligible.to_vec()
         } else {
@@ -909,16 +1137,25 @@ impl Router {
             .map(|(state, &eligible)| eligible && !state.drained)
             .collect::<Vec<_>>();
         let horizon_mode = self.config.affinity_horizon.mode;
+        let l3_weight = self.config.affinity_horizon.l3_affinity_weight;
         let localities = inner
             .states
             .iter()
             .zip(&eligible)
             .map(|(state, &is_eligible)| {
                 if is_eligible && self.config.affinity == Affinity::Prefix {
-                    Locality::walk(
+                    let l3_h = match state.l3_horizon.as_ref() {
+                        None => L3Horizon::Disabled,
+                        Some(fill) => match fill.horizon(now) {
+                            None => L3Horizon::Unbounded,
+                            Some(d) => L3Horizon::Bounded(d),
+                        },
+                    };
+                    Locality::walk_tiered(
                         fingerprints,
                         |fingerprint| state.lru.peek(fingerprint).copied(),
                         state.horizon.horizon(now),
+                        l3_h,
                         now,
                     )
                 } else {
@@ -927,10 +1164,13 @@ impl Router {
             })
             .collect::<Vec<_>>();
         let cap = self.config.max_overlap_blocks;
-        let score = |use_fresh: bool| {
+        let est_prompt_tokens = estimate_prompt_tokens(body_bytes);
+        let use_adaptive_enforce =
+            self.extensions.adaptive_cost_mode == AdaptiveCostMode::Enforce && adaptive.is_some();
+        let build_scores = |use_fresh: bool, apply_adaptive: bool| {
             let overlap_of = |locality: &Locality| {
                 if use_fresh {
-                    locality.fresh_overlap
+                    locality.effective_fresh_overlap(l3_weight)
                 } else {
                     locality.raw_overlap
                 }
@@ -968,48 +1208,172 @@ impl Router {
                         0
                     };
                     let projected_load = state.load.saturating_add(additional_load);
+                    let ramp_frac = ramp_fractions
+                        .get(index)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let ramp_penalty = ramp_frac * (self.extensions.warmup_ramp_load_units as f64);
+
+                    let hit_rate = if body_bytes == 0 {
+                        0.0
+                    } else {
+                        ((overlap.saturating_mul(self.config.chunk_bytes)).min(body_bytes) as f64)
+                            / (body_bytes as f64)
+                    };
+                    let request_prefill_tokens =
+                        ((est_prompt_tokens as f64) * (1.0 - hit_rate)).round() as usize;
+
+                    let (err_pen, lat_pen) = if apply_adaptive {
+                        let err = adaptive
+                            .and_then(|p| p.error_penalty.get(index).copied())
+                            .unwrap_or(0.0);
+                        let lat = adaptive
+                            .and_then(|p| p.latency_penalty.get(index).copied())
+                            .unwrap_or(0.0);
+                        (err, lat)
+                    } else {
+                        (0.0, 0.0)
+                    };
+
+                    // Anti-thrashing guardrail (OpenAI): error penalty always applies
+                    // so broken replicas shed traffic immediately; latency gradient
+                    // penalty applies fully to cold/spillover candidates and is
+                    // bounded below warm affinity so healthy sessions don't thrash.
+                    let applied_lat_pen = if overlap == 0 {
+                        lat_pen
+                    } else {
+                        lat_pen.min(0.5)
+                    };
+
+                    let (sticky_eligible, weighted) = match self.extensions.route_policy {
+                        RoutePolicy::Linear => {
+                            let effective_load =
+                                projected_load as f64 + ramp_penalty + err_pen + applied_lat_pen;
+                            (false, affinity as f64 - self.config.alpha * effective_load)
+                        }
+                        RoutePolicy::StickyUntilSaturated => {
+                            let base_tau = self.extensions.saturation.tau_tokens(index);
+                            // Newly admitted recovering replicas ramp their tau from 25% -> 100%.
+                            let effective_tau = base_tau * (1.0 - 0.75 * ramp_frac);
+                            let warm_enough = overlap > 0
+                                && hit_rate >= self.extensions.saturation.affinity_threshold;
+                            let unsaturated =
+                                (state.prefill_tokens_inflight as f64) <= effective_tau;
+                            // High error rate disqualifies stickiness so broken replicas shed load.
+                            let error_disqualified = err_pen >= 2.0;
+                            let sticky =
+                                serving[index] && warm_enough && unsaturated && !error_disqualified;
+                            let load_cost = match self.extensions.saturation.bottleneck {
+                                SaturationBottleneck::Prefill => {
+                                    let ramp_tokens = ramp_frac * base_tau * 0.5;
+                                    let adaptive_tokens =
+                                        (err_pen + applied_lat_pen) * (base_tau * 0.1).max(1_024.0);
+                                    state.prefill_tokens_inflight as f64
+                                        + request_prefill_tokens as f64
+                                        + ramp_tokens
+                                        + adaptive_tokens
+                                }
+                                SaturationBottleneck::Decode => {
+                                    state.inflight as f64 + ramp_penalty + err_pen + applied_lat_pen
+                                }
+                            };
+                            (sticky, -load_cost)
+                        }
+                    };
+
                     Score {
                         index,
                         overlap,
                         affinity,
                         load: state.load,
                         request_load,
-                        #[allow(clippy::cast_precision_loss)]
-                        weighted: affinity as f64 - self.config.alpha * projected_load as f64,
+                        request_prefill_tokens,
+                        sticky_eligible,
+                        weighted,
                         healthy: serving[index],
-                        stale: locality.stale_blocks(),
+                        stale: locality.stale_blocks_weighted(l3_weight),
                         horizon_ms: locality.horizon_ms,
                         ages: locality.ages.clone(),
                     }
                 })
                 .collect::<Vec<_>>()
         };
+        let policy = self.extensions.route_policy;
         // Eligible scores decide; ineligible ones only keep state cardinality.
         let split = |scores: Vec<Score>| -> (Vec<Score>, Vec<Score>) {
             scores.into_iter().partition(|score| eligible[score.index])
         };
         let candidate_count = localities.len();
         let sort = |scores: &mut Vec<Score>, profile_tie_break: bool| {
+            let any_sticky = policy == RoutePolicy::StickyUntilSaturated
+                && scores.iter().any(|score| score.sticky_eligible);
             scores.sort_by(|left, right| {
-                compare_scores(
-                    left,
-                    right,
-                    rotation,
-                    candidate_count,
-                    preference,
-                    &self.config.speculation_profiles,
-                    profile_tie_break,
-                )
+                let sticky_ord = if any_sticky {
+                    right.sticky_eligible.cmp(&left.sticky_eligible)
+                } else {
+                    Ordering::Equal
+                };
+                sticky_ord.then_with(|| {
+                    compare_scores(
+                        left,
+                        right,
+                        rotation,
+                        candidate_count,
+                        preference,
+                        &self.config.speculation_profiles,
+                        profile_tie_break,
+                    )
+                })
             });
         };
         let enforce = horizon_mode == AffinityHorizonMode::Enforce;
-        let (mut scores, mut ineligible) = split(score(enforce));
+        let (mut scores, mut ineligible) = split(build_scores(enforce, use_adaptive_enforce));
         sort(&mut scores, false);
         sort(&mut ineligible, false);
+
+        // Observe-mode counterfactual for adaptive cost (GMSR/DLB + error cost).
+        let adaptive_cost_outcome =
+            if self.extensions.adaptive_cost_mode == AdaptiveCostMode::Off || adaptive.is_none() {
+                AdaptiveCostOutcome::Off
+            } else {
+                let (mut baseline, _) = split(build_scores(enforce, !use_adaptive_enforce));
+                sort(&mut baseline, false);
+                if scores.first().map(|s| s.index) == baseline.first().map(|s| s.index) {
+                    AdaptiveCostOutcome::Unchanged
+                } else if use_adaptive_enforce {
+                    AdaptiveCostOutcome::Moved
+                } else {
+                    AdaptiveCostOutcome::WouldMove
+                }
+            };
+
+        let saturation_outcome = match policy {
+            RoutePolicy::Linear => SaturationOutcome::Off,
+            RoutePolicy::StickyUntilSaturated => {
+                let any_sticky = scores.iter().any(|s| s.sticky_eligible);
+                if any_sticky {
+                    SaturationOutcome::Sticky
+                } else if scores.iter().any(|s| {
+                    s.healthy
+                        && s.overlap > 0
+                        && (body_bytes > 0
+                            && ((s.overlap.saturating_mul(self.config.chunk_bytes)).min(body_bytes)
+                                as f64)
+                                / (body_bytes as f64)
+                                >= self.extensions.saturation.affinity_threshold)
+                }) {
+                    SaturationOutcome::SaturatedSpillover
+                } else {
+                    SaturationOutcome::Cold
+                }
+            }
+        };
+
         let horizon_observation = if horizon_mode == AffinityHorizonMode::Off {
             AffinityHorizonObservation::off()
         } else {
-            let (mut alternative, _) = split(score(!enforce));
+            let (mut alternative, _) = split(build_scores(!enforce, use_adaptive_enforce));
             sort(&mut alternative, false);
             let mut alternative_affinity = vec![0; candidate_count];
             for score in &alternative {
@@ -1030,7 +1394,8 @@ impl Router {
                 .iter()
                 .any(|score| score.affinity != alternative_affinity[score.index])
                 || eligible_localities().any(|locality| {
-                    locality.fresh_overlap.min(cap) < locality.raw_overlap.min(cap)
+                    locality.effective_fresh_overlap(l3_weight).min(cap)
+                        < locality.raw_overlap.min(cap)
                 });
             let outcome = if eligible_localities().all(|locality| locality.raw_overlap == 0) {
                 AffinityHorizonOutcome::NoOverlap
@@ -1057,11 +1422,77 @@ impl Router {
             &self.config.speculation_profiles,
             preference,
         );
+        let speculation_enforced = self.config.speculation_mode == SpeculationRouteMode::Prefer
+            && matches!(
+                profile_outcome,
+                SpeculationRouteOutcome::Moved | SpeculationRouteOutcome::Match
+            );
         if self.config.speculation_mode == SpeculationRouteMode::Prefer
             && profile_outcome == SpeculationRouteOutcome::Moved
         {
             sort(&mut scores, true);
         }
+
+        // Power-of-Two Choices (P2C) for cold / saturation-spillover assignment
+        // across >= 3 healthy eligible replicas. Runs after horizon and
+        // speculation observations/re-sort so randomized picks neither
+        // contaminate counterfactual telemetry nor get overwritten by Prefer.
+        let p2c_outcome = match self.extensions.cold_picker {
+            ColdPicker::LeastLoad => P2cOutcome::Off,
+            ColdPicker::P2c => {
+                let is_cold_or_spillover = scores.first().is_some_and(|s| {
+                    s.overlap == 0 || saturation_outcome == SaturationOutcome::SaturatedSpillover
+                });
+                let preferred_profile = speculation_enforced.then(|| {
+                    scores
+                        .first()
+                        .and_then(|s| self.config.speculation_profiles.get(s.index))
+                        .copied()
+                        .unwrap_or(SpeculationProfile::Standard)
+                });
+                let healthy_positions: Vec<usize> = scores
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.healthy
+                            && preferred_profile.is_none_or(|wanted| {
+                                self.config
+                                    .speculation_profiles
+                                    .get(s.index)
+                                    .copied()
+                                    .unwrap_or(SpeculationProfile::Standard)
+                                    == wanted
+                            })
+                    })
+                    .map(|(pos, _)| pos)
+                    .collect();
+                if !is_cold_or_spillover {
+                    P2cOutcome::SkippedWarm
+                } else if healthy_positions.len() < 3 {
+                    P2cOutcome::SkippedSmallFleet
+                } else {
+                    let h = healthy_positions.len();
+                    let a_idx = (rand_a as usize) % h;
+                    let mut b_idx = (rand_b as usize) % (h - 1);
+                    if b_idx >= a_idx {
+                        b_idx += 1;
+                    }
+                    let pos_a = healthy_positions[a_idx];
+                    let pos_b = healthy_positions[b_idx];
+                    // Since `scores` is already sorted best-first, the smaller position
+                    // has the better score (lower load / cost).
+                    let winner_pos = pos_a.min(pos_b);
+                    if winner_pos > 0 {
+                        let winner = scores.remove(winner_pos);
+                        scores.insert(0, winner);
+                    }
+                    P2cOutcome::Selected
+                }
+            }
+        };
+        let estimated_prefill_tokens = scores
+            .first()
+            .map_or(0, |score| score.request_prefill_tokens);
         let decision = decision_from_scores(&scores, &ineligible, fingerprints.len(), rotation);
         (
             decision,
@@ -1070,6 +1501,12 @@ impl Router {
                 outcome: profile_outcome,
             },
             horizon_observation,
+            RouteExtras {
+                saturation: saturation_outcome,
+                p2c: p2c_outcome,
+                adaptive_cost: adaptive_cost_outcome,
+                estimated_prefill_tokens,
+            },
         )
     }
 
@@ -1119,6 +1556,9 @@ impl Router {
         };
         if let Some(tokens) = new_kv_tokens {
             state.horizon.record_fill(tokens, now);
+            if let Some(l3) = state.l3_horizon.as_mut() {
+                l3.record(tokens, now);
+            }
         }
         for fingerprint in fingerprints {
             state.lru.push(*fingerprint, now);
@@ -1155,6 +1595,9 @@ impl Router {
         };
         state.lru.clear();
         state.horizon.reset();
+        if let Some(l3) = state.l3_horizon.as_mut() {
+            l3.clear();
+        }
     }
 
     /// Current eviction horizon per upstream; `None` is unbounded.
@@ -1182,6 +1625,7 @@ impl Router {
             router: Arc::clone(self),
             upstream,
             units,
+            prefill_tokens: 0,
             released: false,
         }
     }
@@ -1219,6 +1663,17 @@ impl Router {
         units: usize,
         require_healthy: bool,
     ) -> Option<(LoadGuard, (usize, usize))> {
+        self.acquire_gated_with_prefill(upstream, units, 0, require_healthy)
+            .map(|(guard, (inflight, load, _))| (guard, (inflight, load)))
+    }
+
+    pub(crate) fn acquire_gated_with_prefill(
+        self: &Arc<Self>,
+        upstream: usize,
+        units: usize,
+        prefill_tokens: usize,
+        require_healthy: bool,
+    ) -> Option<(LoadGuard, (usize, usize, usize))> {
         let units = units.max(1);
         let counts = {
             let mut inner = self.inner.lock();
@@ -1228,17 +1683,63 @@ impl Router {
             }
             state.inflight += 1;
             state.load += units;
-            (state.inflight, state.load)
+            state.prefill_tokens_inflight =
+                state.prefill_tokens_inflight.saturating_add(prefill_tokens);
+            (state.inflight, state.load, state.prefill_tokens_inflight)
         };
         Some((
             LoadGuard {
                 router: Arc::clone(self),
                 upstream,
                 units,
+                prefill_tokens,
                 released: false,
             },
             counts,
         ))
+    }
+
+    /// Snapshot of active inflight request counts across all upstreams.
+    #[must_use]
+    pub fn inflight_snapshot(&self) -> Vec<usize> {
+        self.inner
+            .lock()
+            .states
+            .iter()
+            .map(|state| state.inflight)
+            .collect()
+    }
+
+    /// Current uncapped uncached prefill tokens in flight on an upstream.
+    #[must_use]
+    pub fn prefill_tokens_inflight(&self, upstream: usize) -> usize {
+        self.inner
+            .lock()
+            .states
+            .get(upstream)
+            .map_or(0, |state| state.prefill_tokens_inflight)
+    }
+
+    /// Estimate uncached prefill tokens for a given body length and block overlap.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn estimate_uncached_prefill_tokens(
+        &self,
+        body_bytes: usize,
+        overlap_blocks: usize,
+    ) -> usize {
+        if body_bytes == 0 {
+            return 0;
+        }
+        let est = estimate_prompt_tokens(body_bytes);
+        let hit_rate = ((overlap_blocks.saturating_mul(self.config.chunk_bytes)).min(body_bytes)
+            as f64)
+            / (body_bytes as f64);
+        ((est as f64) * (1.0 - hit_rate)).round() as usize
     }
 
     pub fn set_healthy(&self, upstream: usize, healthy: bool) {
@@ -1306,6 +1807,7 @@ pub struct LoadGuard {
     router: Arc<Router>,
     upstream: usize,
     units: usize,
+    prefill_tokens: usize,
     released: bool,
 }
 
@@ -1325,26 +1827,64 @@ impl LoadGuard {
     }
 
     pub(crate) fn reduce_counts(&mut self, units: usize) -> Option<(usize, usize)> {
+        self.reduce_counts_with_prefill(units)
+            .map(|(inflight, load, _)| (inflight, load))
+    }
+
+    pub(crate) fn reduce_counts_with_prefill(
+        &mut self,
+        units: usize,
+    ) -> Option<(usize, usize, usize)> {
         if self.released {
             return None;
         }
         let units = units.max(1);
-        if units >= self.units {
+        let release_load = self.units.saturating_sub(units);
+        let release_prefill = self.prefill_tokens;
+        if release_load == 0 && release_prefill == 0 {
             return None;
         }
-        let released = self.units - units;
         let mut inner = self.router.inner.lock();
         let state = inner.states.get_mut(self.upstream)?;
-        state.load = state.load.saturating_sub(released);
-        self.units = units;
-        Some((state.inflight, state.load))
+        state.load = state.load.saturating_sub(release_load);
+        state.prefill_tokens_inflight = state
+            .prefill_tokens_inflight
+            .saturating_sub(release_prefill);
+        if release_load > 0 {
+            self.units = units;
+        }
+        self.prefill_tokens = 0;
+        Some((state.inflight, state.load, state.prefill_tokens_inflight))
+    }
+
+    /// Release only the uncapped uncached prefill-token reservation at the
+    /// first generated streaming token, without modifying legacy `load_units`.
+    pub(crate) fn release_prefill_tokens(&mut self) -> Option<(usize, usize, usize)> {
+        if self.released || self.prefill_tokens == 0 {
+            return None;
+        }
+        let release_prefill = self.prefill_tokens;
+        let mut inner = self.router.inner.lock();
+        let state = inner.states.get_mut(self.upstream)?;
+        state.prefill_tokens_inflight = state
+            .prefill_tokens_inflight
+            .saturating_sub(release_prefill);
+        self.prefill_tokens = 0;
+        Some((state.inflight, state.load, state.prefill_tokens_inflight))
     }
 
     pub(crate) fn do_release(&mut self) -> Option<(usize, usize)> {
+        self.do_release_with_prefill()
+            .map(|(inflight, load, _)| (inflight, load))
+    }
+
+    pub(crate) fn do_release_with_prefill(&mut self) -> Option<(usize, usize, usize)> {
         if self.released {
             return None;
         }
         self.released = true;
+        let release_prefill = self.prefill_tokens;
+        self.prefill_tokens = 0;
         self.router
             .inner
             .lock()
@@ -1353,7 +1893,10 @@ impl LoadGuard {
             .map(|state| {
                 state.inflight = state.inflight.saturating_sub(1);
                 state.load = state.load.saturating_sub(self.units);
-                (state.inflight, state.load)
+                state.prefill_tokens_inflight = state
+                    .prefill_tokens_inflight
+                    .saturating_sub(release_prefill);
+                (state.inflight, state.load, state.prefill_tokens_inflight)
             })
     }
 }
@@ -1631,12 +2174,30 @@ fn canonical_prefix_matches_wire_goldens_at_every_cut() {
     }
 }
 
-fn chain_fingerprints(prompt: &[u8], chunk_bytes: usize) -> Vec<u64> {
+#[must_use]
+const fn estimate_prompt_tokens(body_bytes: usize) -> usize {
+    if body_bytes == 0 {
+        0
+    } else {
+        body_bytes.div_ceil(4)
+    }
+}
+
+fn fnv1a_salt_seed(salt: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in b"ramjet-tenant-salt\0".iter().chain(salt) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn chain_fingerprints_seeded(prompt: &[u8], chunk_bytes: usize, seed: u64) -> Vec<u64> {
     if prompt.is_empty() || chunk_bytes == 0 {
         return Vec::new();
     }
     let mut output = Vec::with_capacity(prompt.len().div_ceil(chunk_bytes));
-    let mut previous = 0_u64;
+    let mut previous = seed;
     for chunk in prompt.chunks(chunk_bytes) {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for byte in previous.to_le_bytes().iter().chain(chunk) {
@@ -2533,6 +3094,7 @@ mod tests {
         configured.affinity_horizon = AffinityHorizonConfig {
             mode,
             source: Some(source),
+            ..AffinityHorizonConfig::off()
         };
         Router::new(configured)
     }
@@ -2735,6 +3297,7 @@ mod tests {
             source: Some(AffinityHorizonSource::Fill {
                 capacity_tokens: vec![Some(u64::MAX), Some(u64::MAX)],
             }),
+            ..AffinityHorizonConfig::off()
         };
         let router = Arc::new(Router::new(configured));
         let threads = (0..8)
@@ -3049,6 +3612,7 @@ mod tests {
         configured.affinity_horizon = AffinityHorizonConfig {
             mode: AffinityHorizonMode::Observe,
             source: Some(AffinityHorizonSource::Static { seconds: 60 }),
+            ..AffinityHorizonConfig::off()
         };
         Router::new(configured)
     }
@@ -3311,5 +3875,274 @@ mod tests {
         let ids = br#"{"model":"m","prompt":[1,2,3],"stream":true}"#;
         let ids_reordered = br#"{"stream":false,"prompt":[1,2,3],"model":"m"}"#;
         assert_eq!(router.fingerprints(ids), router.fingerprints(ids_reordered));
+    }
+
+    #[test]
+    fn salted_fingerprints_isolate_distinct_principals() {
+        let router = Router::new(config());
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"shared secret system prompt across tenants"}]}"#;
+        let obj = serde_json::from_slice::<Value>(body)
+            .unwrap()
+            .as_object()
+            .cloned();
+        let unsalted = router.fingerprints_preparsed_with_salt(body, obj.as_ref(), None);
+        let tenant_a =
+            router.fingerprints_preparsed_with_salt(body, obj.as_ref(), Some(b"salt-tenant-a"));
+        let tenant_b =
+            router.fingerprints_preparsed_with_salt(body, obj.as_ref(), Some(b"salt-tenant-b"));
+        assert!(!unsalted.is_empty());
+        assert_ne!(unsalted, tenant_a);
+        assert_ne!(tenant_a, tenant_b);
+        // Same tenant stays deterministic.
+        assert_eq!(
+            tenant_a,
+            router.fingerprints_preparsed_with_salt(body, obj.as_ref(), Some(b"salt-tenant-a"))
+        );
+    }
+
+    #[test]
+    fn sticky_until_saturated_keeps_warm_replica_below_tau_and_spills_above_tau() {
+        let mut cfg = config();
+        cfg.chunk_bytes = 64;
+        let ext = RouterExtensions {
+            route_policy: RoutePolicy::StickyUntilSaturated,
+            saturation: SaturationConfig {
+                // tau = 1000 tok/s * 10s = 10_000 uncached tokens
+                peak_prefill_tps: vec![1_000.0, 1_000.0],
+                max_ttft_penalty_ms: 10_000,
+                affinity_threshold: 0.5,
+                bottleneck: SaturationBottleneck::Prefill,
+            },
+            ..RouterExtensions::default()
+        };
+        let router = Arc::new(Router::with_extensions(cfg, ext));
+        let body = serde_json::to_vec(&json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "x".repeat(1024)}]
+        }))
+        .unwrap();
+        let fps = router.fingerprints(&body);
+        router.observe(0, &fps);
+
+        // Below tau (5_000 <= 10_000): stays sticky on replica 0.
+        let (mut guard_small, _) = router
+            .acquire_gated_with_prefill(0, 2, 5_000, true)
+            .unwrap();
+        let (dec_sticky, _, _, extras_sticky) = router.route_eligible_with_runtime(
+            body.len(),
+            &fps,
+            1,
+            SpeculationPreference::Neutral,
+            &[],
+            &[],
+            None,
+            Instant::now(),
+        );
+        assert_eq!(dec_sticky.candidates[0], 0);
+        assert_eq!(extras_sticky.saturation, SaturationOutcome::Sticky);
+
+        // Push replica 0 above tau (5_000 + 8_000 = 13_000 > 10_000): must spill over to replica 1.
+        let (guard_big, _) = router
+            .acquire_gated_with_prefill(0, 4, 8_000, true)
+            .unwrap();
+        let (dec_spill, _, _, extras_spill) = router.route_eligible_with_runtime(
+            body.len(),
+            &fps,
+            1,
+            SpeculationPreference::Neutral,
+            &[],
+            &[],
+            None,
+            Instant::now(),
+        );
+        assert_eq!(dec_spill.candidates[0], 1);
+        assert_eq!(
+            extras_spill.saturation,
+            SaturationOutcome::SaturatedSpillover
+        );
+
+        // Releasing prefill tokens at first streamed token brings replica 0 back below tau!
+        guard_small.release_prefill_tokens();
+        assert_eq!(router.prefill_tokens_inflight(0), 8_000);
+        let (dec_recovered, _, _, extras_recovered) = router.route_eligible_with_runtime(
+            body.len(),
+            &fps,
+            1,
+            SpeculationPreference::Neutral,
+            &[],
+            &[],
+            None,
+            Instant::now(),
+        );
+        assert_eq!(dec_recovered.candidates[0], 0);
+        assert_eq!(extras_recovered.saturation, SaturationOutcome::Sticky);
+        drop(guard_big);
+        drop(guard_small);
+        assert_eq!(router.prefill_tokens_inflight(0), 0);
+    }
+
+    #[test]
+    fn warmup_ramp_and_adaptive_penalties_steer_cold_and_error_traffic() {
+        let ext = RouterExtensions {
+            warmup_ramp_load_units: 8,
+            adaptive_cost_mode: AdaptiveCostMode::Enforce,
+            ..RouterExtensions::default()
+        };
+        let router = Router::with_extensions(config(), ext);
+        let fps = vec![101, 102, 103, 104];
+
+        // Cold request: replica 0 is ramping (1.0 -> +8 virtual load units), so replica 1 wins.
+        let (dec_ramp, _, _, _) = router.route_eligible_with_runtime(
+            1024,
+            &fps,
+            1,
+            SpeculationPreference::Neutral,
+            &[],
+            &[1.0, 0.0],
+            None,
+            Instant::now(),
+        );
+        assert_eq!(dec_ramp.candidates[0], 1);
+
+        // High error rate on warm replica 0 overrides modest prefix affinity.
+        router.observe(0, &fps);
+        let penalties = AdaptivePenalties {
+            error_penalty: vec![8.0, 0.0],
+            latency_penalty: vec![0.0, 0.0],
+            marginal_cost_s: vec![Some(1.0), Some(1.0)],
+            error_rate: vec![1.0, 0.0],
+        };
+        let (dec_err, _, _, extras_err) = router.route_eligible_with_runtime(
+            1024,
+            &fps,
+            1,
+            SpeculationPreference::Neutral,
+            &[],
+            &[],
+            Some(&penalties),
+            Instant::now(),
+        );
+        assert_eq!(dec_err.candidates[0], 1);
+        assert_eq!(extras_err.adaptive_cost, AdaptiveCostOutcome::Moved);
+    }
+
+    #[test]
+    fn p2c_cold_picker_activates_on_three_plus_healthy_cold_replicas() {
+        let cfg = fleet(4, AffinityBasis::Relative);
+        let ext = RouterExtensions {
+            cold_picker: ColdPicker::P2c,
+            ..RouterExtensions::default()
+        };
+        let router = Router::with_extensions(cfg, ext);
+        let fps = vec![1, 2, 3, 4];
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let (dec, _, _, extras) = router.route_eligible_with_runtime(
+                512,
+                &fps,
+                1,
+                SpeculationPreference::Neutral,
+                &[],
+                &[],
+                None,
+                Instant::now(),
+            );
+            assert_eq!(extras.p2c, P2cOutcome::Selected);
+            seen.insert(dec.candidates[0]);
+        }
+        assert!(
+            seen.len() >= 2,
+            "P2C should spread cold traffic across replicas"
+        );
+    }
+
+    #[test]
+    fn two_tier_l3_horizon_retains_discounted_affinity_after_l1_eviction() {
+        let mut cfg = config();
+        cfg.affinity_horizon = AffinityHorizonConfig {
+            mode: AffinityHorizonMode::Enforce,
+            source: Some(AffinityHorizonSource::Fill {
+                capacity_tokens: vec![Some(100), Some(100)],
+            }),
+            l3_capacity_tokens: vec![Some(1_000), Some(1_000)],
+            l3_affinity_weight: 0.5,
+        };
+        let router = Router::new(cfg);
+        let t0 = Instant::now();
+        let fps: Vec<u64> = (1..=8).collect();
+        // Serve conversation on replica 0 at t0, then evict L1 (write 200 > 100) at t0+10s,
+        // while still well inside L3 (200 < 1000).
+        router.observe_at(0, &fps, Some(50), t0);
+        router.observe_at(0, &[999], Some(200), t0 + Duration::from_secs(10));
+
+        let (dec, _, _, _) = router.route_eligible_with_runtime(
+            1024,
+            &fps,
+            1,
+            SpeculationPreference::Neutral,
+            &[],
+            &[],
+            None,
+            t0 + Duration::from_secs(20),
+        );
+        // Replica 0 still gets discounted L3 affinity (8 * 0.5 = 4 blocks) and beats cold replica 1.
+        assert_eq!(dec.candidates[0], 0);
+        assert_eq!(dec.overlap_blocks, 4);
+        // Journal replay invariant: overlap_blocks + stale_blocks == raw_overlap (4 + 4 == 8).
+        assert_eq!(candidate(&dec, 0).stale_blocks, 4);
+    }
+
+    #[test]
+    fn p2c_preserves_horizon_observation_and_speculation_prefer() {
+        // 4 replicas: 0..2 have no speculation, 2..4 have MTP; horizon enforced.
+        // On a cold request with PreferSpeculative, Prefer moves the winner to an MTP
+        // replica; since only 2 MTP replicas exist, P2C skips rather than overriding Prefer,
+        // and horizon_observation stays NoOverlap (not Moved).
+        let mut cfg = fleet(4, AffinityBasis::Relative);
+        cfg.affinity_horizon = AffinityHorizonConfig {
+            mode: AffinityHorizonMode::Enforce,
+            source: Some(AffinityHorizonSource::Static { seconds: 60 }),
+            l3_capacity_tokens: Vec::new(),
+            l3_affinity_weight: 0.5,
+        };
+        cfg.speculation_mode = SpeculationRouteMode::Prefer;
+        cfg.speculation_profiles = vec![
+            SpeculationProfile::Standard,
+            SpeculationProfile::Standard,
+            SpeculationProfile::Mtp,
+            SpeculationProfile::Mtp,
+        ];
+        let ext = RouterExtensions {
+            cold_picker: ColdPicker::P2c,
+            ..RouterExtensions::default()
+        };
+        let router = Router::with_extensions(cfg, ext);
+        let fps = vec![10, 20, 30, 40];
+        let mut saw_moved = false;
+        let mut saw_match = false;
+        for _ in 0..16 {
+            let (dec, spec, horizon, extras) = router.route_eligible_with_runtime(
+                512,
+                &fps,
+                1,
+                SpeculationPreference::Mtp,
+                &[],
+                &[],
+                None,
+                Instant::now(),
+            );
+            assert_eq!(horizon.outcome, "no_overlap");
+            match spec.outcome {
+                SpeculationRouteOutcome::Moved => saw_moved = true,
+                SpeculationRouteOutcome::Match => saw_match = true,
+                other => panic!("unexpected speculation outcome: {other:?}"),
+            }
+            assert!(
+                dec.candidates[0] == 2 || dec.candidates[0] == 3,
+                "PreferSpeculative must keep an MTP replica even with P2C enabled"
+            );
+            assert_eq!(extras.p2c, P2cOutcome::SkippedSmallFleet);
+        }
+        assert!(saw_moved && saw_match);
     }
 }

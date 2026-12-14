@@ -83,6 +83,10 @@ export interface ServingSample {
   cache_l2_tps?: number | null
   /** Fleet-wide cached prompt tokens/sec served from L3 (NVMe / storage HiCache). */
   cache_l3_tps?: number | null
+  /** Empirical prefill share of request duration (TTFT / duration * 100). */
+  prefill_time_share_pct?: number | null
+  /** Little's Law theoretical decode interactivity multiplier under PD disagg (1 / (1 - p)). */
+  pd_disagg_gain?: number | null
   upstreams?: UpstreamSample[]
 }
 

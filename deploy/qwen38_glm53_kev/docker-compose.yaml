@@ -76,7 +76,27 @@ services:
       RJ_ROUTE_PROJECTED_LOAD: "false"
       RJ_ROUTE_SPECULATION_MODE: "off"
       RJ_ROUTE_PREFIX_SINGLE_FLIGHT_MODE: "off"
-      RJ_ROUTE_AFFINITY_HORIZON_MODE: "off"
+      # Inference routing upgrades (2026-12-14, qualified in EXPERIMENTS.md):
+      # - sticky_until_saturated (llm-d): -14.7% wall / -15.5% tail TTFT / +17.2% TPS
+      #   under burst while matching 99.6% of steady-state production turns.
+      # - per-principal prefix isolation + cache_salt injection for minted rjk_* tokens.
+      # - two-tier L1 GPU + L3 NVMe fill horizon (GLM has 150G L3 HiCache per replica).
+      # - adaptive GMSR/DLB latency-gradient + error-folded soft cost + 60s warmup ramp.
+      RJ_ROUTE_POLICY: ${RJ_ROUTE_POLICY:-sticky_until_saturated}
+      RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS: "${RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS:-12000,12000,16000,16000,16000,16000}"
+      RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS: "${RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS:-1000}"
+      RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD: "${RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD:-0.35}"
+      RJ_ROUTE_SATURATION_BOTTLENECK: ${RJ_ROUTE_SATURATION_BOTTLENECK:-prefill}
+      RJ_CACHE_ISOLATION: ${RJ_CACHE_ISOLATION:-principal}
+      RJ_CACHE_ISOLATION_INJECT_SALT: "${RJ_CACHE_ISOLATION_INJECT_SALT:-true}"
+      RJ_ROUTE_ADAPTIVE_COST_MODE: ${RJ_ROUTE_ADAPTIVE_COST_MODE:-enforce}
+      RJ_ROUTE_ERROR_PENALTY_WEIGHT: "${RJ_ROUTE_ERROR_PENALTY_WEIGHT:-8.0}"
+      RJ_ROUTE_LATENCY_GRADIENT_WEIGHT: "${RJ_ROUTE_LATENCY_GRADIENT_WEIGHT:-1.0}"
+      RJ_ROUTE_AFFINITY_HORIZON_MODE: ${RJ_ROUTE_AFFINITY_HORIZON_MODE:-enforce}
+      RJ_ROUTE_AFFINITY_HORIZON_SOURCE: ${RJ_ROUTE_AFFINITY_HORIZON_SOURCE:-fill}
+      RJ_ROUTE_KV_CAPACITY_TOKENS: "${RJ_ROUTE_KV_CAPACITY_TOKENS:-500000,500000,772480,772480,779328,779328}"
+      RJ_ROUTE_KV_L3_CAPACITY_TOKENS: "${RJ_ROUTE_KV_L3_CAPACITY_TOKENS:-4000000,4000000,-,-,-,-}"
+      RJ_ROUTE_L3_AFFINITY_WEIGHT: "${RJ_ROUTE_L3_AFFINITY_WEIGHT:-0.5}"
       # Long-prompt lane, off by default. With a positive byte threshold
       # (600000 is ~150k tokens) long requests route only to glm53sm120-c.
       # Measured 2026-09-26: two concurrent ~290k-token conversations do not
@@ -106,6 +126,8 @@ services:
       RJ_UPSTREAM_WARMUP_MODE: enforce
       RJ_UPSTREAM_WARMUP_CONSECUTIVE_SUCCESSES: "3"
       RJ_UPSTREAM_WARMUP_STABLE_SECONDS: "30"
+      RJ_UPSTREAM_WARMUP_RAMP_SECONDS: "${RJ_UPSTREAM_WARMUP_RAMP_SECONDS:-60}"
+      RJ_UPSTREAM_WARMUP_RAMP_LOAD_UNITS: "${RJ_UPSTREAM_WARMUP_RAMP_LOAD_UNITS:-8}"
       RJ_IDLE_DRAIN_MODE: "off"
       RJ_MACHINEVIEW_HOST_ROOT: /host
       RJ_MACHINEVIEW_DISKS: /,/prod
