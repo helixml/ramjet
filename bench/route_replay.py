@@ -644,6 +644,47 @@ def replay(
     return rows
 
 
+def choose_sticky_until_saturated(record, tau_load_units, affinity_threshold=0.5):
+    """Offline counterfactual replay of llm-d's sticky-until-saturated policy.
+
+    A candidate qualifies as sticky when healthy, its estimated prefix hit rate
+    meets `affinity_threshold`, and its active load is at most `tau_load_units`.
+    Past saturation, affinity is ignored and the least-loaded healthy candidate wins.
+    """
+    candidates = record.get("candidates", [])
+    if not candidates:
+        return None
+    request_bytes = max(int(record.get("request_bytes") or 0), 1)
+    chunk_bytes = max(int(record.get("chunk_bytes") or 2048), 1)
+    rotation = int(record.get("rotation") or 0)
+    count = len(candidates)
+
+    def hit_rate(c):
+        return min(c["overlap_blocks"] * chunk_bytes, request_bytes) / request_bytes
+
+    def is_sticky(c):
+        return (
+            c["healthy"]
+            and c["overlap_blocks"] > 0
+            and hit_rate(c) >= affinity_threshold
+            and c["load_units"] <= tau_load_units
+        )
+
+    any_sticky = any(is_sticky(c) for c in candidates)
+
+    def sort_key(c):
+        lookahead = c["load_units"] + c.get("request_load_units", 1)
+        return (
+            not c["healthy"],
+            not is_sticky(c) if any_sticky else False,
+            lookahead,
+            -c["overlap_blocks"],
+            (c["upstream"] + rotation) % count,
+        )
+
+    return min(candidates, key=sort_key)["upstream"]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", help="journal/log file, or - for stdin")
@@ -717,6 +758,20 @@ def main(argv=None):
             "sweep absolute,marginal affinity scoring; marginal credits only overlap "
             "above the least-warm healthy candidate before the cap"
         ),
+    )
+    parser.add_argument(
+        "--sticky-tau-load-units",
+        type=float,
+        help=(
+            "also evaluate llm-d sticky-until-saturated counterfactual at this active "
+            "load-unit saturation ceiling (reports summary line after linear sweep)"
+        ),
+    )
+    parser.add_argument(
+        "--sticky-affinity-threshold",
+        type=float,
+        default=0.5,
+        help="minimum estimated hit fraction (0..1) for --sticky-tau-load-units",
     )
     parser.add_argument("--json", action="store_true", help="emit one JSON object per policy")
     args = parser.parse_args(argv)
@@ -804,6 +859,39 @@ def main(argv=None):
                 f"{row['observed_warm_complete']}/{row['observed_cold_complete']:<5} "
                 f"{row['observed_warm_ttft_ms_median'] if row['observed_warm_ttft_ms_median'] is not None else '-':>9} "
                 f"{row['observed_cold_ttft_ms_median'] if row['observed_cold_ttft_ms_median'] is not None else '-':>9}"
+            )
+    if args.sticky_tau_load_units is not None:
+        sticky_choices = [
+            choose_sticky_until_saturated(
+                record, args.sticky_tau_load_units, args.sticky_affinity_threshold
+            )
+            for record in starts
+        ]
+        sticky_valid = [
+            (rec, choice) for rec, choice in zip(starts, sticky_choices) if choice is not None
+        ]
+        agree = sum(1 for rec, choice in sticky_valid if choice == rec.get("chosen"))
+        sticky_counts = {
+            str(u): sum(1 for _, c in sticky_valid if c == u)
+            for u in sorted({c for _, c in sticky_valid})
+        }
+        sticky_row = {
+            "policy": "sticky_until_saturated",
+            "tau_load_units": args.sticky_tau_load_units,
+            "affinity_threshold": args.sticky_affinity_threshold,
+            "requests": len(sticky_valid),
+            "agreement_pct": round(100 * agree / len(sticky_valid), 1) if sticky_valid else None,
+            "counterfactual_migrations": len(sticky_valid) - agree,
+            "route_counts": sticky_counts,
+        }
+        if args.json:
+            print(json.dumps(sticky_row, sort_keys=True))
+        else:
+            routes = ",".join(f"{k}:{v}" for k, v in sticky_counts.items())
+            print(
+                f"sticky_until_saturated(tau={args.sticky_tau_load_units:g},thr={args.sticky_affinity_threshold:g}): "
+                f"requests={sticky_row['requests']} agree%={sticky_row['agreement_pct']} "
+                f"moves={sticky_row['counterfactual_migrations']} routes={routes}"
             )
     return 0
 

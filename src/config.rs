@@ -13,6 +13,7 @@ use crate::{
     affinity_horizon::{AffinityHorizonConfig, AffinityHorizonMode, AffinityHorizonSource},
     engine_park::{EngineParkConfig, ParkActuator, SleepLevel},
     idle_drain::{IdleDrainConfig, IdleDrainMode, IdleDrainRelease},
+    latency_model::{AdaptiveCostMode, LatencyModelConfig},
     long_session::LongSessionConfig,
     topology::{self, Topology},
 };
@@ -49,6 +50,10 @@ const MAX_DECISION_STATE_AFFINITY_CAPACITY: usize = 1_000_000;
 const MAX_AFFINITY_HORIZON_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_UPSTREAM_WARMUP_STABLE_SECONDS: usize = 15 * 60;
 const MAX_UPSTREAM_WARMUP_CONSECUTIVE_SUCCESSES: usize = 60;
+const MAX_UPSTREAM_WARMUP_RAMP_SECONDS: usize = 3_600;
+const MAX_UPSTREAM_WARMUP_RAMP_LOAD_UNITS: usize = 64;
+const MAX_SATURATION_TTFT_PENALTY_MS: u64 = 600_000;
+const MAX_SHADOW_EVAL_INFLIGHT: usize = 64;
 const MAX_UPSTREAM_MODEL_BYTES: usize = 256;
 const DEFAULT_API_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8000);
 const DEFAULT_METRICS_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9090);
@@ -79,6 +84,7 @@ pub enum LongPromptLaneSharing {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Config {
     pub upstreams: Vec<Url>,
     /// Exact model ID owned by each upstream. Empty preserves the legacy
@@ -123,6 +129,16 @@ pub struct Config {
     pub upstream_warmup_mode: WarmupAdmissionMode,
     pub upstream_warmup_consecutive_successes: usize,
     pub upstream_warmup_stable_seconds: usize,
+    pub upstream_warmup_ramp_seconds: usize,
+    pub upstream_warmup_ramp_load_units: usize,
+    pub cache_isolation_mode: CacheIsolationMode,
+    pub cache_isolation_inject_salt: bool,
+    pub route_policy: RoutePolicy,
+    pub route_saturation: SaturationConfig,
+    pub route_cold_picker: ColdPicker,
+    pub route_latency_model: LatencyModelConfig,
+    pub shadow_eval: ShadowEvalConfig,
+    pub model_compaction_routes: BTreeMap<String, String>,
     pub dspark_guard_mode: DsparkGuardMode,
     pub dspark_guard_interval_ms: usize,
     pub dspark_guard_consecutive_windows: usize,
@@ -360,6 +376,136 @@ impl UpstreamApiProfile {
             Self::OpenAi => "openai",
             Self::SystemOne => "systemone",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CacheIsolationMode {
+    #[default]
+    Off,
+    Principal,
+}
+
+impl CacheIsolationMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Principal => "principal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RoutePolicy {
+    #[default]
+    Linear,
+    StickyUntilSaturated,
+}
+
+impl RoutePolicy {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::StickyUntilSaturated => "sticky_until_saturated",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SaturationBottleneck {
+    #[default]
+    Prefill,
+    Decode,
+}
+
+impl SaturationBottleneck {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaturationConfig {
+    /// Calibrated peak uncached prefill throughput per upstream (tokens/s).
+    pub peak_prefill_tps: Vec<f64>,
+    /// Maximum acceptable TTFT queueing penalty before spilling off a warm replica.
+    pub max_ttft_penalty_ms: u64,
+    /// Minimum estimated prefix hit fraction (`0.0..=1.0`) to qualify as sticky.
+    pub affinity_threshold: f64,
+    /// Bottleneck load signal (`prefill` uncached tokens vs `decode` active streams).
+    pub bottleneck: SaturationBottleneck,
+}
+
+impl Default for SaturationConfig {
+    fn default() -> Self {
+        Self {
+            peak_prefill_tps: Vec::new(),
+            max_ttft_penalty_ms: 14_000,
+            affinity_threshold: 0.5,
+            bottleneck: SaturationBottleneck::Prefill,
+        }
+    }
+}
+
+impl SaturationConfig {
+    /// Hardware-calibrated saturation threshold `τ = peak_prefill_tps * max_ttft_penalty_ms / 1000`
+    /// in uncached prefill tokens for `upstream`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn tau_tokens(&self, upstream: usize) -> f64 {
+        let tps = self
+            .peak_prefill_tps
+            .get(upstream)
+            .copied()
+            .unwrap_or(16_384.0);
+        tps * (self.max_ttft_penalty_ms as f64 / 1_000.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ColdPicker {
+    #[default]
+    LeastLoad,
+    P2c,
+}
+
+impl ColdPicker {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LeastLoad => "least_load",
+            Self::P2c => "p2c",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShadowEvalConfig {
+    pub target_model: Option<String>,
+    pub sample_rate: f64,
+    pub max_inflight: usize,
+}
+
+impl Default for ShadowEvalConfig {
+    fn default() -> Self {
+        Self {
+            target_model: None,
+            sample_rate: 0.0,
+            max_inflight: 4,
+        }
+    }
+}
+
+impl ShadowEvalConfig {
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.target_model.is_some() && self.sample_rate > 0.0
     }
 }
 
@@ -1006,6 +1152,79 @@ impl Config {
             30,
             MAX_UPSTREAM_WARMUP_STABLE_SECONDS,
         )?;
+        let upstream_warmup_ramp_seconds = parse(
+            &mut get,
+            "RJ_UPSTREAM_WARMUP_RAMP_SECONDS",
+            60_usize,
+            "a non-negative integer",
+        )?;
+        if upstream_warmup_ramp_seconds > MAX_UPSTREAM_WARMUP_RAMP_SECONDS {
+            return Err(invalid(
+                "RJ_UPSTREAM_WARMUP_RAMP_SECONDS",
+                upstream_warmup_ramp_seconds.to_string(),
+                "at most 3600 seconds",
+            ));
+        }
+        let upstream_warmup_ramp_load_units = bounded_positive(
+            &mut get,
+            "RJ_UPSTREAM_WARMUP_RAMP_LOAD_UNITS",
+            8,
+            MAX_UPSTREAM_WARMUP_RAMP_LOAD_UNITS,
+        )?;
+        let cache_isolation_mode = match get("RJ_CACHE_ISOLATION").as_deref().unwrap_or("principal")
+        {
+            "off" => CacheIsolationMode::Off,
+            "principal" => CacheIsolationMode::Principal,
+            value => {
+                return Err(invalid(
+                    "RJ_CACHE_ISOLATION",
+                    value.to_owned(),
+                    "off or principal",
+                ));
+            }
+        };
+        let cache_isolation_inject_salt = parse(
+            &mut get,
+            "RJ_CACHE_ISOLATION_INJECT_SALT",
+            false,
+            "a boolean",
+        )?;
+        if cache_isolation_inject_salt && cache_isolation_mode == CacheIsolationMode::Off {
+            return Err(invalid(
+                "RJ_CACHE_ISOLATION_INJECT_SALT",
+                "true".to_owned(),
+                "false unless RJ_CACHE_ISOLATION=principal",
+            ));
+        }
+        let route_policy = match get("RJ_ROUTE_POLICY")
+            .as_deref()
+            .unwrap_or("sticky_until_saturated")
+        {
+            "linear" => RoutePolicy::Linear,
+            "sticky_until_saturated" => RoutePolicy::StickyUntilSaturated,
+            value => {
+                return Err(invalid(
+                    "RJ_ROUTE_POLICY",
+                    value.to_owned(),
+                    "linear or sticky_until_saturated",
+                ));
+            }
+        };
+        let route_saturation = saturation_settings(&mut get, route_policy, upstreams.len())?;
+        let route_cold_picker = match get("RJ_ROUTE_COLD_PICKER").as_deref().unwrap_or("p2c") {
+            "least_load" => ColdPicker::LeastLoad,
+            "p2c" => ColdPicker::P2c,
+            value => {
+                return Err(invalid(
+                    "RJ_ROUTE_COLD_PICKER",
+                    value.to_owned(),
+                    "least_load or p2c",
+                ));
+            }
+        };
+        let route_latency_model = latency_model_settings(&mut get)?;
+        let shadow_eval = shadow_eval_settings(&mut get, &upstream_models)?;
+        let model_compaction_routes = model_compaction_route_settings(&mut get, &upstream_models)?;
         let dspark_guard_mode = dspark_guard_mode(&mut get, upstream_admission_mode)?;
         let dspark_guard_interval_ms = bounded_positive(
             &mut get,
@@ -1159,6 +1378,16 @@ impl Config {
             upstream_warmup_mode,
             upstream_warmup_consecutive_successes,
             upstream_warmup_stable_seconds,
+            upstream_warmup_ramp_seconds,
+            upstream_warmup_ramp_load_units,
+            cache_isolation_mode,
+            cache_isolation_inject_salt,
+            route_policy,
+            route_saturation,
+            route_cold_picker,
+            route_latency_model,
+            shadow_eval,
+            model_compaction_routes,
             upstream_admission_timeout_ms: bounded_positive(
                 &mut get,
                 "RJ_UPSTREAM_ADMISSION_TIMEOUT_MS",
@@ -2242,10 +2471,276 @@ fn affinity_horizon_settings(
             ));
         }
     };
+    let l3_capacity_tokens = {
+        let raw = value_list(get, "RJ_ROUTE_KV_L3_CAPACITY_TOKENS")?;
+        if raw.is_empty() {
+            Vec::new()
+        } else {
+            if !matches!(source, AffinityHorizonSource::Fill { .. }) {
+                return Err(invalid(
+                    "RJ_ROUTE_KV_L3_CAPACITY_TOKENS",
+                    "<redacted>".to_owned(),
+                    "unset unless RJ_ROUTE_AFFINITY_HORIZON_SOURCE=fill",
+                ));
+            }
+            capacity_list(
+                get,
+                "RJ_ROUTE_KV_L3_CAPACITY_TOKENS",
+                upstreams,
+                "positive integer L3 KV capacities in tokens, or - for an unknown replica",
+            )?
+        }
+    };
+    let l3_affinity_weight = parse(
+        get,
+        "RJ_ROUTE_L3_AFFINITY_WEIGHT",
+        0.5_f64,
+        "a number between 0 and 1",
+    )?;
+    if !(0.0..=1.0).contains(&l3_affinity_weight) || !l3_affinity_weight.is_finite() {
+        return Err(invalid(
+            "RJ_ROUTE_L3_AFFINITY_WEIGHT",
+            l3_affinity_weight.to_string(),
+            "a finite number from 0.0 through 1.0",
+        ));
+    }
     Ok(AffinityHorizonConfig {
         mode,
         source: Some(source),
+        l3_capacity_tokens,
+        l3_affinity_weight,
     })
+}
+
+fn saturation_settings(
+    get: &mut impl FnMut(&str) -> Option<String>,
+    policy: RoutePolicy,
+    upstreams: usize,
+) -> Result<SaturationConfig, ConfigError> {
+    let bottleneck = match get("RJ_ROUTE_SATURATION_BOTTLENECK")
+        .as_deref()
+        .unwrap_or("prefill")
+    {
+        "prefill" => SaturationBottleneck::Prefill,
+        "decode" => SaturationBottleneck::Decode,
+        value => {
+            return Err(invalid(
+                "RJ_ROUTE_SATURATION_BOTTLENECK",
+                value.to_owned(),
+                "prefill or decode",
+            ));
+        }
+    };
+    let max_ttft_penalty_ms = parse(
+        get,
+        "RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS",
+        1_500_u64,
+        "a positive integer",
+    )?;
+    if max_ttft_penalty_ms == 0 || max_ttft_penalty_ms > MAX_SATURATION_TTFT_PENALTY_MS {
+        return Err(invalid(
+            "RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS",
+            max_ttft_penalty_ms.to_string(),
+            "an integer from 1 through 600000",
+        ));
+    }
+    let affinity_threshold = parse(
+        get,
+        "RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD",
+        0.35_f64,
+        "a number between 0 and 1",
+    )?;
+    if !(0.0..=1.0).contains(&affinity_threshold) || !affinity_threshold.is_finite() {
+        return Err(invalid(
+            "RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD",
+            affinity_threshold.to_string(),
+            "a finite number from 0.0 through 1.0",
+        ));
+    }
+    let raw_tps = value_list(get, "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS")?;
+    let peak_prefill_tps = if raw_tps.is_empty() {
+        if policy == RoutePolicy::StickyUntilSaturated {
+            vec![16_000.0; upstreams]
+        } else {
+            Vec::new()
+        }
+    } else {
+        let parsed = raw_tps
+            .into_iter()
+            .map(|value| {
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or(())
+            })
+            .collect::<Result<Vec<_>, ()>>()
+            .map_err(|()| {
+                invalid(
+                    "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS",
+                    "<redacted>".to_owned(),
+                    "positive finite tok/s values",
+                )
+            })?;
+        if parsed.len() == 1 {
+            vec![parsed[0]; upstreams]
+        } else if parsed.len() == upstreams {
+            parsed
+        } else {
+            return Err(invalid(
+                "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS",
+                format!("{} values for {upstreams} upstreams", parsed.len()),
+                "one value or one per upstream",
+            ));
+        }
+    };
+    Ok(SaturationConfig {
+        peak_prefill_tps,
+        max_ttft_penalty_ms,
+        affinity_threshold,
+        bottleneck,
+    })
+}
+
+fn latency_model_settings(
+    get: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<LatencyModelConfig, ConfigError> {
+    let mode = match get("RJ_ROUTE_ADAPTIVE_COST_MODE")
+        .as_deref()
+        .unwrap_or("enforce")
+    {
+        "off" => AdaptiveCostMode::Off,
+        "observe" => AdaptiveCostMode::Observe,
+        "enforce" => AdaptiveCostMode::Enforce,
+        value => {
+            return Err(invalid(
+                "RJ_ROUTE_ADAPTIVE_COST_MODE",
+                value.to_owned(),
+                "off, observe, or enforce",
+            ));
+        }
+    };
+    let error_penalty_weight = parse(
+        get,
+        "RJ_ROUTE_ERROR_PENALTY_WEIGHT",
+        8.0_f64,
+        "a non-negative finite number",
+    )?;
+    if !(0.0..=100.0).contains(&error_penalty_weight) || !error_penalty_weight.is_finite() {
+        return Err(invalid(
+            "RJ_ROUTE_ERROR_PENALTY_WEIGHT",
+            error_penalty_weight.to_string(),
+            "a finite number from 0.0 through 100.0",
+        ));
+    }
+    let latency_gradient_weight = parse(
+        get,
+        "RJ_ROUTE_LATENCY_GRADIENT_WEIGHT",
+        1.0_f64,
+        "a non-negative finite number",
+    )?;
+    if !(0.0..=100.0).contains(&latency_gradient_weight) || !latency_gradient_weight.is_finite() {
+        return Err(invalid(
+            "RJ_ROUTE_LATENCY_GRADIENT_WEIGHT",
+            latency_gradient_weight.to_string(),
+            "a finite number from 0.0 through 100.0",
+        ));
+    }
+    Ok(LatencyModelConfig {
+        mode,
+        error_penalty_weight,
+        latency_gradient_weight,
+    })
+}
+
+fn shadow_eval_settings(
+    get: &mut impl FnMut(&str) -> Option<String>,
+    upstream_models: &[String],
+) -> Result<ShadowEvalConfig, ConfigError> {
+    let target_model = get("RJ_SHADOW_EVAL_TARGET_MODEL")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let sample_rate = parse(
+        get,
+        "RJ_SHADOW_EVAL_SAMPLE_RATE",
+        0.0_f64,
+        "a number between 0 and 1",
+    )?;
+    if !(0.0..=1.0).contains(&sample_rate) || !sample_rate.is_finite() {
+        return Err(invalid(
+            "RJ_SHADOW_EVAL_SAMPLE_RATE",
+            sample_rate.to_string(),
+            "a finite number from 0.0 through 1.0",
+        ));
+    }
+    let max_inflight = bounded_positive(
+        get,
+        "RJ_SHADOW_EVAL_MAX_INFLIGHT",
+        4,
+        MAX_SHADOW_EVAL_INFLIGHT,
+    )?;
+    if sample_rate > 0.0 && target_model.is_none() {
+        return Err(invalid(
+            "RJ_SHADOW_EVAL_TARGET_MODEL",
+            String::new(),
+            "a configured model ID when RJ_SHADOW_EVAL_SAMPLE_RATE > 0",
+        ));
+    }
+    if let Some(ref model) = target_model
+        && (upstream_models.is_empty() || !upstream_models.iter().any(|m| m == model))
+    {
+        return Err(invalid(
+            "RJ_SHADOW_EVAL_TARGET_MODEL",
+            model.clone(),
+            "a model present in RJ_UPSTREAM_MODELS",
+        ));
+    }
+    Ok(ShadowEvalConfig {
+        target_model,
+        sample_rate,
+        max_inflight,
+    })
+}
+
+fn model_compaction_route_settings(
+    get: &mut impl FnMut(&str) -> Option<String>,
+    upstream_models: &[String],
+) -> Result<BTreeMap<String, String>, ConfigError> {
+    let mut routes = BTreeMap::new();
+    for entry in value_list(get, "RJ_MODEL_COMPACTION_ROUTES")? {
+        let Some((source, target)) = entry.split_once('=') else {
+            return Err(invalid(
+                "RJ_MODEL_COMPACTION_ROUTES",
+                entry,
+                "source=target model pairs",
+            ));
+        };
+        let source = source.trim();
+        let target = target.trim();
+        if source.is_empty()
+            || target.is_empty()
+            || source == target
+            || !upstream_models.iter().any(|m| m == source)
+            || !upstream_models.iter().any(|m| m == target)
+        {
+            return Err(invalid(
+                "RJ_MODEL_COMPACTION_ROUTES",
+                entry,
+                "distinct source=target models present in RJ_UPSTREAM_MODELS",
+            ));
+        }
+        if routes
+            .insert(source.to_owned(), target.to_owned())
+            .is_some()
+        {
+            return Err(invalid(
+                "RJ_MODEL_COMPACTION_ROUTES",
+                source.to_owned(),
+                "unique source models",
+            ));
+        }
+    }
+    Ok(routes)
 }
 
 fn static_affinity_horizon(seconds: Option<String>) -> Result<AffinityHorizonSource, ConfigError> {
@@ -3952,6 +4447,7 @@ mod tests {
             AffinityHorizonConfig {
                 mode: AffinityHorizonMode::Observe,
                 source: Some(AffinityHorizonSource::Static { seconds: 900 }),
+                ..AffinityHorizonConfig::off()
             }
         );
 
@@ -3970,6 +4466,7 @@ mod tests {
                 source: Some(AffinityHorizonSource::Fill {
                     capacity_tokens: vec![Some(2_667_258), Some(2_667_258)],
                 }),
+                ..AffinityHorizonConfig::off()
             }
         );
 
@@ -5059,5 +5556,80 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_inference_routing_upgrades_and_rejects_invalid_combinations() {
+        let ok = Config::from_lookup(|key| match key {
+            "RJ_UPSTREAM" => Some("http://a:8000,http://b:8000".to_owned()),
+            "RJ_UPSTREAM_MODELS" => Some("glm,qwen".to_owned()),
+            "RJ_CACHE_ISOLATION" => Some("principal".to_owned()),
+            "RJ_CACHE_ISOLATION_INJECT_SALT" => Some("true".to_owned()),
+            "RJ_ROUTE_POLICY" => Some("sticky_until_saturated".to_owned()),
+            "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS" => Some("12000,24000".to_owned()),
+            "RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS" => Some("4000".to_owned()),
+            "RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD" => Some("0.7".to_owned()),
+            "RJ_ROUTE_SATURATION_BOTTLENECK" => Some("prefill".to_owned()),
+            "RJ_ROUTE_COLD_PICKER" => Some("p2c".to_owned()),
+            "RJ_UPSTREAM_WARMUP_MODE"
+            | "RJ_ROUTE_ADAPTIVE_COST_MODE"
+            | "RJ_ROUTE_AFFINITY_HORIZON_MODE" => Some("enforce".to_owned()),
+            "RJ_UPSTREAM_WARMUP_RAMP_SECONDS" => Some("60".to_owned()),
+            "RJ_UPSTREAM_WARMUP_RAMP_LOAD_UNITS" => Some("12".to_owned()),
+            "RJ_ROUTE_ERROR_PENALTY_WEIGHT" => Some("10".to_owned()),
+            "RJ_ROUTE_LATENCY_GRADIENT_WEIGHT" => Some("2".to_owned()),
+            "RJ_ROUTE_AFFINITY_HORIZON_SOURCE" => Some("fill".to_owned()),
+            "RJ_ROUTE_KV_CAPACITY_TOKENS" => Some("500000".to_owned()),
+            "RJ_ROUTE_KV_L3_CAPACITY_TOKENS" => Some("5000000".to_owned()),
+            "RJ_ROUTE_L3_AFFINITY_WEIGHT" => Some("0.4".to_owned()),
+            "RJ_SHADOW_EVAL_TARGET_MODEL" => Some("qwen".to_owned()),
+            "RJ_SHADOW_EVAL_SAMPLE_RATE" => Some("0.1".to_owned()),
+            "RJ_MODEL_COMPACTION_ROUTES" => Some("qwen=glm".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(ok.cache_isolation_mode, CacheIsolationMode::Principal);
+        assert!(ok.cache_isolation_inject_salt);
+        assert_eq!(ok.route_policy, RoutePolicy::StickyUntilSaturated);
+        assert!((ok.route_saturation.tau_tokens(0) - 48_000.0).abs() < 1e-6);
+        assert!((ok.route_saturation.tau_tokens(1) - 96_000.0).abs() < 1e-6);
+        assert_eq!(ok.route_cold_picker, ColdPicker::P2c);
+        assert_eq!(ok.upstream_warmup_ramp_seconds, 60);
+        assert_eq!(ok.route_latency_model.mode, AdaptiveCostMode::Enforce);
+        assert_eq!(
+            ok.route_affinity_horizon.l3_capacity_tokens,
+            vec![Some(5_000_000), Some(5_000_000)]
+        );
+        assert!(ok.shadow_eval.enabled());
+        assert_eq!(
+            ok.model_compaction_routes.get("qwen").map(String::as_str),
+            Some("glm")
+        );
+
+        // Inject salt without principal isolation is rejected.
+        assert!(
+            Config::from_lookup(|key| match key {
+                "RJ_CACHE_ISOLATION" => Some("off".to_owned()),
+                "RJ_CACHE_ISOLATION_INJECT_SALT" => Some("true".to_owned()),
+                _ => None,
+            })
+            .is_err()
+        );
+        // Defaults enable the qualified routing upgrades out of the box.
+        let defaults = Config::from_lookup(|_| None).unwrap();
+        assert_eq!(defaults.cache_isolation_mode, CacheIsolationMode::Principal);
+        assert_eq!(defaults.route_policy, RoutePolicy::StickyUntilSaturated);
+        assert_eq!(defaults.route_cold_picker, ColdPicker::P2c);
+        assert_eq!(defaults.upstream_warmup_ramp_seconds, 60);
+        assert_eq!(defaults.route_latency_model.mode, AdaptiveCostMode::Enforce);
+        assert!((defaults.route_saturation.tau_tokens(0) - 24_000.0).abs() < 1e-6);
+        // Invalid peak prefill TPS is still rejected.
+        assert!(
+            Config::from_lookup(|key| match key {
+                "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS" => Some("0".to_owned()),
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

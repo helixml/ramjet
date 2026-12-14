@@ -21,8 +21,27 @@ long residents would overflow its KV pool, and the prefix-index blocks of a
 conversation the model evicts stop attracting traffic. Watch
 `ramjet_route_long_session_total{outcome}` and
 `ramjet_route_long_session_resident_tokens`; roll back with
-`RJ_ROUTE_LONG_SESSION_TOKENS=0`. Kev-small was
-removed on 2026-10-07; the history below describes the original four-upstream
+`RJ_ROUTE_LONG_SESSION_TOKENS=0`.
+
+Inference routing upgrades are enabled (2026-12-14, qualified in
+`EXPERIMENTS.md`):
+- `RJ_ROUTE_POLICY=sticky_until_saturated` with calibrated per-replica peak
+  prefill throughput (`12000,12000,16000,16000,16000,16000` tok/s),
+  `max_ttft_penalty_ms=1000`, and `affinity_threshold=0.35`. Rollback:
+  `RJ_ROUTE_POLICY=linear`.
+- `RJ_CACHE_ISOLATION=principal` + `RJ_CACHE_ISOLATION_INJECT_SALT=true`
+  isolating minted `rjk_*` principals in prefix routing and forwarding an
+  opaque `cache_salt`. Rollback: `RJ_CACHE_ISOLATION=off`.
+- `RJ_ROUTE_ADAPTIVE_COST_MODE=enforce` (GMSR/DLB marginal latency + probe RTT
+  + time-decayed EWMA error cost) and `RJ_UPSTREAM_WARMUP_RAMP_SECONDS=60`
+  (decaying post-recovery virtual load bias). Rollback:
+  `RJ_ROUTE_ADAPTIVE_COST_MODE=off` / `RJ_UPSTREAM_WARMUP_RAMP_SECONDS=0`.
+- Two-tier fill horizon (`RJ_ROUTE_AFFINITY_HORIZON_MODE=enforce`,
+  `RJ_ROUTE_AFFINITY_HORIZON_SOURCE=fill`, L1 capacities matching each engine's
+  GPU pool and `4000000`-token L3 NVMe HiCache horizon on `glm53sm120-b`/`-c`
+  at `0.5×` credit). Rollback: `RJ_ROUTE_AFFINITY_HORIZON_MODE=off`.
+
+Kev-small was removed on 2026-10-07; the history below describes the original four-upstream
 rollout.
 
 ## API authentication lives in Ramjet

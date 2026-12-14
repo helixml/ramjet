@@ -136,6 +136,18 @@ pub struct Metrics {
     pub snapshot_route_connections_active: GaugeVec,
     pub snapshot_route_attempts: CounterVec,
     pub snapshot_route_attempt_results: CounterVec,
+    pub cache_isolation_requests: CounterVec,
+    pub route_saturation: CounterVec,
+    pub upstream_prefill_tokens_inflight: GaugeVec,
+    pub upstream_warmup_ramp_fraction: GaugeVec,
+    pub route_p2c: CounterVec,
+    pub route_adaptive_cost: CounterVec,
+    pub upstream_ewma_error_rate: GaugeVec,
+    pub upstream_probe_rtt_seconds: GaugeVec,
+    pub upstream_marginal_cost_seconds: GaugeVec,
+    pub shadow_eval: CounterVec,
+    pub shadow_eval_ttft: HistogramVec,
+    pub model_compaction_routes: CounterVec,
 }
 
 impl Metrics {
@@ -876,6 +888,67 @@ impl Metrics {
                 "LB snapshot companion attempt results by bounded outcome",
                 &["engine", "outcome"],
             )?,
+            cache_isolation_requests: counter(
+                "ramjet_cache_isolation_requests_total",
+                "Requests handled under per-principal prefix cache isolation by outcome",
+                &["outcome"],
+            )?,
+            route_saturation: counter(
+                "ramjet_route_saturation_total",
+                "Sticky-until-saturated routing decisions by upstream and outcome",
+                &["upstream", "outcome"],
+            )?,
+            upstream_prefill_tokens_inflight: gauge(
+                "ramjet_upstream_prefill_tokens_inflight",
+                "Uncapped estimated uncached prefill tokens currently in flight per upstream",
+                &["upstream"],
+            )?,
+            upstream_warmup_ramp_fraction: gauge(
+                "ramjet_upstream_warmup_ramp_fraction",
+                "Remaining gradual warmup ramp bias fraction (0..1) per upstream",
+                &["upstream"],
+            )?,
+            route_p2c: counter(
+                "ramjet_route_p2c_total",
+                "Power-of-two-choices cold-assignment outcomes",
+                &["outcome"],
+            )?,
+            route_adaptive_cost: counter(
+                "ramjet_route_adaptive_cost_total",
+                "Adaptive latency-gradient and error-folded cost outcomes",
+                &["mode", "outcome"],
+            )?,
+            upstream_ewma_error_rate: gauge(
+                "ramjet_upstream_ewma_error_rate",
+                "Time-decayed EWMA upstream error rate (0..1)",
+                &["upstream"],
+            )?,
+            upstream_probe_rtt_seconds: gauge(
+                "ramjet_upstream_probe_rtt_seconds",
+                "EWMA readiness probe round-trip time in seconds per upstream",
+                &["upstream"],
+            )?,
+            upstream_marginal_cost_seconds: gauge(
+                "ramjet_upstream_marginal_cost_seconds",
+                "Estimated marginal latency cost (1/mu'(N) + 2*RTT) in seconds per upstream",
+                &["upstream"],
+            )?,
+            shadow_eval: counter(
+                "ramjet_shadow_eval_total",
+                "Dark-launch shadow evaluation mirror requests by source, target, and outcome",
+                &["source_model", "target_model", "outcome"],
+            )?,
+            shadow_eval_ttft: histogram(
+                "ramjet_shadow_eval_ttft_seconds",
+                "Time to first byte/token on dark-launch shadow evaluation requests",
+                latency,
+                &["target_model"],
+            )?,
+            model_compaction_routes: counter(
+                "ramjet_model_compaction_routes_total",
+                "Compaction-boundary model routing outcomes",
+                &["outcome"],
+            )?,
         };
         for mode in ["off", "shadow", "prefer"] {
             for outcome in crate::prefix_single_flight::PREFIX_SINGLE_FLIGHT_OUTCOMES {
@@ -1189,6 +1262,18 @@ impl Metrics {
             Box::new(self.snapshot_route_connections_active.clone()),
             Box::new(self.snapshot_route_attempts.clone()),
             Box::new(self.snapshot_route_attempt_results.clone()),
+            Box::new(self.cache_isolation_requests.clone()),
+            Box::new(self.route_saturation.clone()),
+            Box::new(self.upstream_prefill_tokens_inflight.clone()),
+            Box::new(self.upstream_warmup_ramp_fraction.clone()),
+            Box::new(self.route_p2c.clone()),
+            Box::new(self.route_adaptive_cost.clone()),
+            Box::new(self.upstream_ewma_error_rate.clone()),
+            Box::new(self.upstream_probe_rtt_seconds.clone()),
+            Box::new(self.upstream_marginal_cost_seconds.clone()),
+            Box::new(self.shadow_eval.clone()),
+            Box::new(self.shadow_eval_ttft.clone()),
+            Box::new(self.model_compaction_routes.clone()),
         ]
     }
 }

@@ -81,6 +81,25 @@ resolving across the rename.
 | `RJ_UPSTREAM_WARMUP_MODE` | `off` | `off`, observation-only `shadow`, or `enforce` passive admission for a replica recovering from observed health loss. HTTP admission only. |
 | `RJ_UPSTREAM_WARMUP_CONSECUTIVE_SUCCESSES` | `3` | Successful existing readiness probes required after recovery before passive warmup admits the replica. |
 | `RJ_UPSTREAM_WARMUP_STABLE_SECONDS` | `30` | Minimum healthy interval from the first successful recovery probe to admission. |
+| `RJ_UPSTREAM_WARMUP_RAMP_SECONDS` | `60` | Gradual cold-start ramp window (0–3600s; `0` disables) after a recovering replica is admitted. Adds a linearly decaying virtual load bias and ramps `sticky_until_saturated` τ from 25% to 100% so recovered replicas are not slammed by a cold herd. |
+| `RJ_UPSTREAM_WARMUP_RAMP_LOAD_UNITS` | `8` | Peak virtual load units applied at the start of the gradual warmup ramp (1–64). |
+| `RJ_CACHE_ISOLATION` | `principal` | `principal` (default: salts chain fingerprints per authenticated principal so distinct tenants never inherit each other's prefix routing affinity) or `off` (shared prefix index). |
+| `RJ_CACHE_ISOLATION_INJECT_SALT` | `false` | When `true` (requires `RJ_CACHE_ISOLATION=principal`), injects/overrides `cache_salt` in forwarded OpenAI JSON bodies with an opaque per-principal digest for engine-side prefix isolation and LMCache per-tenant encryption. |
+| `RJ_ROUTE_POLICY` | `sticky_until_saturated` | `sticky_until_saturated` (default: `llm-d` hardware-calibrated saturation spillover using uncapped prefill tokens in flight) or `linear` (`affinity - alpha * load`). |
+| `RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS` | `16000` | Calibrated peak uncached prefill throughput (tok/s), one value or one per upstream (defaults to `16000` per upstream under `sticky_until_saturated`). |
+| `RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS` | `1500` | Maximum TTFT queueing penalty (1–600000 ms) used to compute `τ = peak_prefill_tps * max_ttft_penalty_ms / 1000`. |
+| `RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD` | `0.35` | Minimum estimated prefix hit fraction (`0.0..=1.0`) for a replica to qualify as sticky under `sticky_until_saturated`. |
+| `RJ_ROUTE_SATURATION_BOTTLENECK` | `prefill` | Load signal under `sticky_until_saturated`: `prefill` (lookahead uncached prefill tokens in flight) or `decode` (active stream count). |
+| `RJ_ROUTE_COLD_PICKER` | `p2c` | Cold/spillover assignment picker: `p2c` (default: Power-of-Two Choices across ≥3 healthy eligible replicas; skips automatically on 1–2 replicas) or `least_load`. |
+| `RJ_ROUTE_ADAPTIVE_COST_MODE` | `enforce` | `enforce` (default), `observe`, or `off` online latency-gradient (`1/μ'(N) + 2τ`, GMSR/Google DLB) and time-decayed EWMA error-folded cost (OpenRouter). |
+| `RJ_ROUTE_ERROR_PENALTY_WEIGHT` | `8.0` | Virtual load-unit penalty at 100% EWMA error rate (`0.0..=100.0`). |
+| `RJ_ROUTE_LATENCY_GRADIENT_WEIGHT` | `1.0` | Scaling weight for normalized marginal latency + RTT cost on cold/spillover requests (`0.0..=100.0`). |
+| `RJ_ROUTE_KV_L3_CAPACITY_TOKENS` | unset | Optional L3 NVMe KV capacity per upstream (or `-`) when `RJ_ROUTE_AFFINITY_HORIZON_SOURCE=fill`. Blocks evicted from L1 but inside L3 keep discounted affinity. |
+| `RJ_ROUTE_L3_AFFINITY_WEIGHT` | `0.5` | Fractional affinity weight (`0.0..=1.0`) for blocks resident in L3 NVMe after L1 eviction. |
+| `RJ_SHADOW_EVAL_TARGET_MODEL` | unset | Candidate model ID (in `RJ_UPSTREAM_MODELS`) for dark-launch background shadow evaluation. |
+| `RJ_SHADOW_EVAL_SAMPLE_RATE` | `0.0` | Fraction (`0.0..=1.0`) of eligible requests mirrored asynchronously to `RJ_SHADOW_EVAL_TARGET_MODEL` without delaying the caller. |
+| `RJ_SHADOW_EVAL_MAX_INFLIGHT` | `4` | Maximum concurrent dark-launch shadow requests (1–64). |
+| `RJ_MODEL_COMPACTION_ROUTES` | unset | Optional `source=target` model pairs (both in `RJ_UPSTREAM_MODELS`). Switches from `source` to `target` only on turn 1 / context compaction (`overlap == 0`), keeping warm mid-session turns pinned to their cached model. |
 | `RJ_AFFINITY` | `prefix` | `prefix` for locality/load scoring; `load` for the load-only baseline. |
 | `RJ_ROUTE_ALPHA` | `4` | Non-negative load penalty in the routing score. |
 | `RJ_ROUTE_CHUNK_BYTES` | `2048` | Bytes per approximate prefix fingerprint block. |

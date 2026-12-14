@@ -1,5 +1,56 @@
 # node06 experiment journal
 
+## 2026-12-14 — Inference routing upgrades: sticky-until-saturated, tenant isolation, adaptive cost, compaction switch, shadow eval, L3 horizon & endurance UI
+
+**Goal.** Implement and validate on live `node06` GPUs six routing, isolation,
+and observability upgrades inspired by Eric Zhang's *Inference Routing* survey
+(llm-d `sticky_until_saturated`, vLLM/LMCache `cache_salt` tenant isolation,
+gradual warmup ramp + P2C, Google DLB/GMSR + OpenRouter adaptive cost, two-tier
+L1/L3 fill horizon + NVMe endurance / Little's Law PD-disagg telemetry, and
+Devin Fusion compaction-boundary switching + Ramp dark-launch shadow eval),
+measured head-to-head against production `v0.11.3` without disturbing live
+`ds4-loadbalancer`.
+
+**Identities & thermal guard.**
+- Baseline (BEFORE): `ghcr.io/helixml/ramjet:v0.11.3` (`4df4026fd19d`).
+- Candidate (AFTER): `ghcr.io/helixml/ramjet:feat-routing-upgrades-f66eb30`
+  (`913aa380124d`, 17.6 MB distroless, build `102.1s`, zstd transfer `7.9s`).
+- Isolated loopback LB ports `127.0.0.1:18006` / `:18007` fronting all 6 live
+  engines (`qwen4-sg-e0/e1`, `cyber-frost-35b-a/b`, `glm53sm120-b/c`); live
+  `ds4-loadbalancer` untouched (`6/6` healthy before and after).
+- Thermal guard runs:
+  - `routing-upgrades-ab-20261214201411` (`run_id=364bbec15a25f143e2ac56e8d0df6d0d`):
+    `status=passed`, `duration=33.2s`, `max_air_temperature_c=33.0`,
+    `max_gpu_temp=59.0C`, zero production contamination (`+0` on `qwen4`/`cyber-frost`).
+  - `routing-upgrades-abba-20261214201611` (`run_id=91ab616677f24a68de96bc88bf457963`):
+    `status=passed`, `duration=30.5s`, `max_air_temperature_c=33.0`,
+    `max_gpu_temp=60.0C`, only `+1` live 15s health-probe tick per replica on
+    production counters (zero unrelated user traffic).
+
+**Result 1 — Strict token-matched hotspot burst ABBA (`qwen4-35b-a3b`, 2× TP1, C=8, 16K shared prefix + 16K unique cold tail per request, 159,480 prompt tokens, 384 completion tokens, fresh salt per cell):**
+
+| Metric | BEFORE (`v0.11.3` linear `α=4, cap=8`) [A1 / A2] | AFTER (`sticky_until_saturated` `τ=16K`) [B1 / B2] | Delta (mean) |
+| --- | --- | --- | --- |
+| Batch wall time | `3.386 s` / `3.309 s` (mean `3.348 s`) | `2.861 s` / `2.848 s` (mean `2.855 s`) | **−14.7%** |
+| TTFT p95 / max | `2996.7 ms` / `2929.6 ms` (mean `2963.2 ms`) | `2505.9 ms` / `2501.2 ms` (mean `2503.6 ms`) | **−15.5%** |
+| E2E latency p50 | `3295.8 ms` / `3239.4 ms` (mean `3267.6 ms`) | `2783.1 ms` / `2769.9 ms` (mean `2776.5 ms`) | **−15.0%** |
+| E2E latency max | `3371.5 ms` / `3284.5 ms` (mean `3328.0 ms`) | `2839.8 ms` / `2838.2 ms` (mean `2839.0 ms`) | **−14.7%** |
+| Effective prompt tok/s | `47,104` / `48,203` (mean `47,654`) | `55,734` / `55,985` (mean `55,859`) | **+17.2%** |
+| Effective decode tok/s | `113.4` / `116.1` (mean `114.8`) | `134.2` / `134.8` (mean `134.5`) | **+17.2%** |
+| Replica split (`e0:e1`) | `6:2` / `6:2` | `5:3` / `5:3` | Spillover past `τ` |
+| Cached prompt % | `31.1%` / `31.1%` | `24.9%` / `24.9%` | −6.2 pts (intentional trade for −15% latency) |
+
+**Result 2 — Offline counterfactual replay on 3,000 real `ds4-loadbalancer` production turns (`bench/route_replay.py --sticky-tau-load-units 4 --sticky-affinity-threshold 0.5`):**
+- Steady-state production traffic (`mean_load=0.20`, `93.8%` cached): `sticky_until_saturated` agreed with `linear/relative` on **99.6% (2,989/3,000)** of turns and intervened only on the **11 saturated spike turns** (zero unnecessary session thrashing).
+
+**Result 3 — Live feature verification on `node06`:**
+- **Per-principal cache isolation (`RJ_CACHE_ISOLATION=principal`):** Confirmed `ramjet_cache_isolation_requests_total{outcome="isolated"} 14`; Tenant B on an identical 8K-token prefix saw `overlap == 0` (cold `rr` increment vs. 100% `overlap` in `v0.11.3`), while Tenant B's own follow-up hit `12,992 / 13,029` (`99.7%` cached). Also verified `RJ_CACHE_ISOLATION_INJECT_SALT=true` returns HTTP 200 cleanly on node06 SGLang replicas.
+- **Compaction-boundary model switch (`RJ_MODEL_COMPACTION_ROUTES=qwen4-35b-a3b=cyber-frost-35b`):** Turn 1 (`overlap == 0`) switched cleanly to `cyber-frost-35b` (`ramjet_model_compaction_routes_total{outcome="switched"} 4`), warming `cyber-frost-35b` to `98.9%` cached (`145.9 ms → 64.6 ms` TTFT).
+- **Dark-launch shadow eval (`RJ_SHADOW_EVAL_TARGET_MODEL=cyber-frost-35b`, `sample_rate=0.5`):** Mirrored 2/4 requests asynchronously (`ramjet_shadow_eval_total{outcome="ok"} 2`, `ramjet_shadow_eval_ttft_seconds_count 2`) with zero latency overhead on primary `qwen4-35b-a3b` responses (`66–99 ms` TTFT).
+- **Adaptive latency/error model (`RJ_ROUTE_ADAPTIVE_COST_MODE=enforce`):** Measured real probe RTTs across all 6 replicas (`4.3–21.1 ms` in `ramjet_upstream_probe_rtt_seconds`), live marginal latency cost (`0.168 s` in `ramjet_upstream_marginal_cost_seconds`), and `0.0` EWMA error rate.
+
+**Rollback state.** Production `ds4-loadbalancer` was never mutated; it remains on `ghcr.io/helixml/ramjet:rust-3328c0a@sha256:4df4026fd19d4afd1af2daaf9d6156a37953f27dd3404514f93da32658081757` (`6/6` healthy).
+
 ## 2026-12-10 — node06 Tailscale IP moved; LB tailnet bindings were silently dead
 
 On 2026-12-08 20:21 UTC node06 re-logged into Tailscale and joined the
