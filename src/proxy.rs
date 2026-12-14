@@ -2791,7 +2791,9 @@ impl Proxy {
             .iter()
             .enumerate()
             .find(|(idx, model)| {
-                model.as_str() == target_model && self.inner.router.state(*idx).is_some_and(|s| s.3)
+                model.as_str() == target_model
+                    && self.inner.router.state(*idx).is_some_and(|s| s.3)
+                    && !self.inner.router.drained(*idx)
             })
             .map(|(idx, _)| idx);
         let Some(target_idx) = target_upstream else {
