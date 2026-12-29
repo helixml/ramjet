@@ -36,6 +36,7 @@ pub mod long_session;
 pub mod machineview;
 pub mod metrics;
 pub mod model;
+pub mod model_aliases;
 pub mod prefix_single_flight;
 pub mod prepare;
 pub mod proxy;

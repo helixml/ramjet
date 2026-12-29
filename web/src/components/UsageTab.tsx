@@ -40,16 +40,19 @@ const CHART_LIMIT = 7
 export function UsageTab({
   tokenFilter,
   onTokenFilter,
+  modelFilter,
+  onModelFilter,
   onUnauthorized,
 }: {
   tokenFilter: string
   onTokenFilter: (token: string) => void
+  modelFilter: string
+  onModelFilter: (model: string) => void
   onUnauthorized: () => void
 }) {
   const [granularity, setGranularity] = useState<Granularity>("hour")
   const [range, setRange] = useState(DEFAULT_RANGE.hour)
   const [groupBy, setGroupBy] = useState<GroupBy>("token")
-  const [modelFilter, setModelFilter] = useState("")
   const tz = useMemo(() => localTzOffsetMin(), [])
 
   const meta = usePoll(fetchUsageMeta, "meta", 60_000, onUnauthorized)
@@ -98,13 +101,13 @@ export function UsageTab({
           value={tokenFilter}
           onChange={onTokenFilter}
         />
-        <SelectField label="model" value={modelFilter} options={modelOptions} onChange={setModelFilter} />
+        <SelectField label="model" value={modelFilter} options={modelOptions} onChange={onModelFilter} />
         {tokenFilter || modelFilter ? (
           <Button
             variant="ghost"
             onClick={() => {
               onTokenFilter("")
-              setModelFilter("")
+              onModelFilter("")
             }}
           >
             clear filters
@@ -127,7 +130,7 @@ export function UsageTab({
         tz={tz}
         onSelectKey={(key) => {
           if (groupBy === "token") onTokenFilter(key)
-          if (groupBy === "model") setModelFilter(key)
+          if (groupBy === "model") onModelFilter(key)
         }}
       />
 

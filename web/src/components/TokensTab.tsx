@@ -102,7 +102,13 @@ export function usageLookup(response: SeriesResponse | null) {
   }
 }
 
-export function TokensTab({ onUnauthorized }: { onUnauthorized: () => void }) {
+export function TokensTab({
+  onUnauthorized,
+  pageSize = PAGE_SIZE,
+}: {
+  onUnauthorized: () => void
+  pageSize?: number
+}) {
   const list = usePoll(listTokens, "tokens", 30_000, onUnauthorized)
   const usage = usePoll(
     () => {
@@ -142,21 +148,24 @@ export function TokensTab({ onUnauthorized }: { onUnauthorized: () => void }) {
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
     const at = Date.now()
-    return tokens.filter(
-      (token) =>
-        (status === "all" || tokenStatusOf(token, at) === status) &&
-        (!needle ||
-          token.name.toLowerCase().includes(needle) ||
-          token.description.toLowerCase().includes(needle) ||
-          token.prefix.toLowerCase().includes(needle)),
-    )
+    const rank: Record<TokenStatus, number> = { active: 0, expired: 1, revoked: 2 }
+    return tokens
+      .filter(
+        (token) =>
+          (status === "all" || tokenStatusOf(token, at) === status) &&
+          (!needle ||
+            token.name.toLowerCase().includes(needle) ||
+            token.description.toLowerCase().includes(needle) ||
+            token.prefix.toLowerCase().includes(needle)),
+      )
+      .sort((a, b) => rank[tokenStatusOf(a, at)] - rank[tokenStatusOf(b, at)])
   }, [tokens, query, status])
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
   // A narrower search can leave the current page past the end.
   useEffect(() => {
     if (page > pages - 1) setPage(pages - 1)
   }, [page, pages])
-  const visible = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
+  const visible = filtered.slice(page * pageSize, (page + 1) * pageSize)
   const disabled = list.missing || (list.data != null && !list.data.enabled)
 
   if (list.loading && list.data == null && !list.error) {
@@ -182,47 +191,52 @@ export function TokensTab({ onUnauthorized }: { onUnauthorized: () => void }) {
 
       {created ? <SecretPanel created={created} onDismiss={() => setCreated(null)} /> : null}
 
-      {list.missing ? null : (
+      {list.missing ? <OtherPrincipals usage={lookup.byKey} tokens={tokens} /> : (
         <Card>
           <CardHeader className="flex-row flex-wrap items-start justify-between gap-2">
             <div className="flex flex-col gap-1">
-              <CardTitle>API tokens</CardTitle>
+              <CardTitle>API keys</CardTitle>
               <CardDescription>
                 {tokens.length === 0
-                  ? "no tokens minted yet"
-                  : `${tokens.length.toLocaleString("en-US")} tokens · ${counts.active.toLocaleString("en-US")} active · ${counts.expired.toLocaleString("en-US")} expired · ${counts.revoked.toLocaleString("en-US")} revoked · usage columns cover the last 24 h · click a token for its detail`}
+                  ? "No API keys minted yet"
+                  : `${tokens.length.toLocaleString("en-US")} keys · ${counts.active.toLocaleString("en-US")} active · ${counts.expired.toLocaleString("en-US")} expired · ${counts.revoked.toLocaleString("en-US")} revoked · 24h usage · select a key for details`}
               </CardDescription>
             </div>
             {disabled ? null : (
               <Button onClick={() => setDialog({ kind: "create" })}>
-                <Plus /> New token
+                <Plus /> New key
               </Button>
             )}
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
             {tokens.length === 0 ? (
-              <div className="flex flex-col items-center gap-2 py-8 text-center">
-                <KeyRound className="text-faint-foreground size-6" />
-                <div className="text-muted-foreground text-xs">
-                  Mint a token per client so its usage, cache hit ratio, and latency can be
-                  told apart from everyone else's.
+              <>
+                <div className="flex flex-col items-center gap-2 py-8 text-center">
+                  <KeyRound className="text-faint-foreground size-6" />
+                  <div className="text-muted-foreground text-xs">
+                    Mint an API key per client so its usage, cache hit ratio, and latency can be
+                    told apart from everyone else's.
+                  </div>
                 </div>
-              </div>
+                <div className="border-t border-border/60 pt-2">
+                  <OtherPrincipals usage={lookup.byKey} tokens={tokens} />
+                </div>
+              </>
             ) : (
               <>
                 <div className="flex flex-wrap items-center gap-2">
-                  <label className="relative">
+                  <label className="relative w-full sm:w-auto">
                     <Search className="text-faint-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
                     <input
                       type="search"
-                      aria-label="Search tokens"
-                      placeholder="search name, description, rjk_ prefix"
+                      aria-label="Search API keys"
+                      placeholder="Search name, description, rjk_ prefix"
                       value={query}
                       onChange={(event) => {
                         setQuery(event.target.value)
                         setPage(0)
                       }}
-                      className={`${inputClass} h-7 w-[280px] py-0 pl-7`}
+                      className={`${inputClass} h-7 w-full py-0 pl-7 sm:w-[280px]`}
                     />
                   </label>
                   <Segmented
@@ -233,17 +247,17 @@ export function TokensTab({ onUnauthorized }: { onUnauthorized: () => void }) {
                       setPage(0)
                     }}
                     options={[
-                      { value: "all", label: `all ${tokens.length.toLocaleString("en-US")}` },
-                      { value: "active", label: `active ${counts.active.toLocaleString("en-US")}` },
-                      { value: "expired", label: `expired ${counts.expired.toLocaleString("en-US")}` },
-                      { value: "revoked", label: `revoked ${counts.revoked.toLocaleString("en-US")}` },
+                      { value: "all", label: `All ${tokens.length.toLocaleString("en-US")}` },
+                      { value: "active", label: `Active ${counts.active.toLocaleString("en-US")}` },
+                      { value: "expired", label: `Expired ${counts.expired.toLocaleString("en-US")}` },
+                      { value: "revoked", label: `Revoked ${counts.revoked.toLocaleString("en-US")}` },
                     ]}
                   />
-                  <Pager page={page} pages={pages} total={filtered.length} onPage={setPage} />
+                  <Pager page={page} pages={pages} pageSize={pageSize} total={filtered.length} onPage={setPage} />
                 </div>
                 {filtered.length === 0 ? (
                   <div className="text-faint-foreground py-6 text-center text-xs">
-                    no token matches this search
+                    No API key matches this search
                   </div>
                 ) : (
                   <TokenTable
@@ -257,17 +271,20 @@ export function TokensTab({ onUnauthorized }: { onUnauthorized: () => void }) {
                   />
                 )}
                 {pages > 1 ? (
-                  <div className="flex justify-end">
-                    <Pager page={page} pages={pages} total={filtered.length} onPage={setPage} />
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+                    <OtherPrincipals usage={lookup.byKey} tokens={tokens} />
+                    <Pager page={page} pages={pages} pageSize={pageSize} total={filtered.length} onPage={setPage} />
                   </div>
-                ) : null}
+                ) : (
+                  <div className="border-t border-border/60 pt-2">
+                    <OtherPrincipals usage={lookup.byKey} tokens={tokens} />
+                  </div>
+                )}
               </>
             )}
           </CardContent>
         </Card>
       )}
-
-      <OtherPrincipals usage={lookup.byKey} tokens={tokens} />
 
       <TokenDialogs
         dialog={dialog}
@@ -283,16 +300,18 @@ export function TokensTab({ onUnauthorized }: { onUnauthorized: () => void }) {
 function Pager({
   page,
   pages,
+  pageSize,
   total,
   onPage,
 }: {
   page: number
   pages: number
+  pageSize: number
   total: number
   onPage: (page: number) => void
 }) {
-  const from = total === 0 ? 0 : page * PAGE_SIZE + 1
-  const to = Math.min(total, (page + 1) * PAGE_SIZE)
+  const from = total === 0 ? 0 : page * pageSize + 1
+  const to = Math.min(total, (page + 1) * pageSize)
   return (
     <div className="ml-auto flex items-center gap-1 text-[11px] text-muted-foreground tabular-nums">
       <span>
@@ -517,105 +536,194 @@ function TokenTable({
       </span>
     )
   return (
-    <div className="overflow-x-auto rounded-md border border-border">
-      <table className="w-full text-xs">
-        <thead className="bg-muted/60">
-          <tr className="text-faint-foreground text-[11px]">
-            {[
-              ["name", "left"],
-              ["token", "left"],
-              ["status", "left"],
-              ["created", "left"],
-              ["expires", "left"],
-              ["last used", "left"],
-              ["24h req", "right"],
-              ["24h tokens", "right"],
-              ["24h cache hit", "right"],
-              ["", "right"],
-            ].map(([label, align], index) => (
-              <th
-                key={index}
-                className={`px-2.5 py-1.5 font-medium whitespace-nowrap ${align === "right" ? "text-right" : "text-left"}`}
-              >
-                {label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {tokens.map((token) => {
-            const status = tokenStatusOf(token, now)
-            const stats = usage(token.id)
-            const soon =
-              status === "active" && token.expires_at_ms != null && token.expires_at_ms - now < 7 * DAY
-            return (
-              <tr
-                key={token.id}
-                onClick={() => {
-                  window.location.hash = detailHref(token.id)
-                }}
-                className={`cursor-pointer border-t border-border/60 hover:bg-muted/50 ${status === "active" ? "" : "opacity-70"}`}
-              >
-                <td className="max-w-[260px] px-2.5 py-1.5">
+    <>
+      {/* Desktop table matching the rest of Management */}
+      <div className="hidden overflow-x-auto md:block">
+        <table className="w-full border-collapse text-xs">
+          <thead>
+            <tr className="text-muted-foreground border-b border-border text-left text-[11px]">
+              {[
+                ["Key", "left"],
+                ["Prefix", "left"],
+                ["Status", "left"],
+                ["Created", "left"],
+                ["Expires", "left"],
+                ["Last used", "left"],
+                ["24h reqs", "right"],
+                ["24h tokens", "right"],
+                ["24h cache hit", "right"],
+                ["Actions", "right"],
+              ].map(([label, align], index) => (
+                <th
+                  key={index}
+                  className={`py-2 font-medium whitespace-nowrap ${index === 0 ? "pr-3" : index === 9 ? "pl-3" : "px-2.5"} ${align === "right" ? "text-right" : "text-left"}`}
+                >
+                  {label}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border/60">
+            {tokens.map((token) => {
+              const status = tokenStatusOf(token, now)
+              const stats = usage(token.id)
+              const soon =
+                status === "active" && token.expires_at_ms != null && token.expires_at_ms - now < 7 * DAY
+              return (
+                <tr
+                  key={token.id}
+                  onClick={() => {
+                    window.location.hash = detailHref(token.id)
+                  }}
+                  className={`cursor-pointer hover:bg-muted/35 transition-colors ${status === "active" ? "" : "opacity-75"}`}
+                >
+                  <td className="max-w-[260px] py-2 pr-3">
+                    <a
+                      href={detailHref(token.id)}
+                      onClick={(event) => event.stopPropagation()}
+                      className="block truncate font-medium underline-offset-2 hover:underline"
+                    >
+                      {token.name}
+                    </a>
+                    {token.description ? (
+                      <div className="text-muted-foreground truncate text-[11px]" title={token.description}>
+                        {token.description}
+                      </div>
+                    ) : null}
+                  </td>
+                  <td className="px-2.5 py-2 font-mono text-[11px] whitespace-nowrap">
+                    {token.prefix}
+                    <span className="text-faint-foreground">_…</span>
+                  </td>
+                  <td className="px-2.5 py-2">
+                    <StatusBadge status={status} />
+                  </td>
+                  <td className="text-muted-foreground px-2.5 py-2">
+                    <When t={token.created_at_ms} now={now} />
+                  </td>
+                  <td className="px-2.5 py-2">
+                    <ExpiryCell token={token} status={status} soon={soon} now={now} />
+                  </td>
+                  <td className="text-muted-foreground px-2.5 py-2">
+                    <When t={token.last_used_ms} now={now} empty="never" />
+                  </td>
+                  <td className="px-2.5 py-2 text-right font-mono tabular-nums">
+                    {typeof stats === "string" ? blank(stats) : fmtCount(stats.requests)}
+                  </td>
+                  <td className="px-2.5 py-2 text-right font-mono tabular-nums">
+                    {typeof stats === "string" ? blank(stats) : fmtCount(stats.prompt_tokens + stats.completion_tokens)}
+                  </td>
+                  <td className="px-2.5 py-2 text-right font-mono tabular-nums">
+                    {typeof stats !== "string" && stats.cache_hit_ratio != null ? (
+                      fmtPct(stats.cache_hit_ratio * 100, 1)
+                    ) : (
+                      <span className="text-faint-foreground">—</span>
+                    )}
+                  </td>
+                  <td className="py-1.5 pl-3 text-right whitespace-nowrap" onClick={(event) => event.stopPropagation()}>
+                    {readOnly ? null : (
+                      <TokenActionButtons
+                        token={token}
+                        status={status}
+                        onEdit={onEdit}
+                        onRevoke={onRevoke}
+                        onDelete={onDelete}
+                      />
+                    )}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Mobile stacked cards (zero horizontal clipping at 390px) */}
+      <div className="flex flex-col gap-2 md:hidden">
+        {tokens.map((token) => {
+          const status = tokenStatusOf(token, now)
+          const stats = usage(token.id)
+          const soon =
+            status === "active" && token.expires_at_ms != null && token.expires_at_ms - now < 7 * DAY
+          return (
+            <div
+              key={token.id}
+              className={`flex flex-col gap-2 rounded-lg border border-border p-3 ${status === "active" ? "" : "opacity-75"}`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
                   <a
                     href={detailHref(token.id)}
-                    onClick={(event) => event.stopPropagation()}
-                    className="block truncate font-medium underline-offset-2 hover:underline"
+                    className="block truncate text-xs font-semibold underline-offset-2 hover:underline"
                   >
                     {token.name}
                   </a>
                   {token.description ? (
-                    <div className="text-muted-foreground truncate text-[11px]" title={token.description}>
+                    <div className="text-muted-foreground truncate text-[11px]">
                       {token.description}
                     </div>
                   ) : null}
-                </td>
-                <td className="px-2.5 py-1.5 font-mono text-[11px] whitespace-nowrap">
-                  {token.prefix}
-                  <span className="text-faint-foreground">_…</span>
-                </td>
-                <td className="px-2.5 py-1.5">
-                  <StatusBadge status={status} />
-                </td>
-                <td className="text-muted-foreground px-2.5 py-1.5">
-                  <When t={token.created_at_ms} now={now} />
-                </td>
-                <td className="px-2.5 py-1.5">
-                  <ExpiryCell token={token} status={status} soon={soon} now={now} />
-                </td>
-                <td className="text-muted-foreground px-2.5 py-1.5">
-                  <When t={token.last_used_ms} now={now} empty="never" />
-                </td>
-                <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
-                  {typeof stats === "string" ? blank(stats) : fmtCount(stats.requests)}
-                </td>
-                <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
-                  {typeof stats === "string" ? blank(stats) : fmtCount(stats.prompt_tokens + stats.completion_tokens)}
-                </td>
-                <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
-                  {typeof stats !== "string" && stats.cache_hit_ratio != null ? (
-                    fmtPct(stats.cache_hit_ratio * 100, 1)
-                  ) : (
-                    <span className="text-faint-foreground">—</span>
-                  )}
-                </td>
-                <td className="px-1.5 py-1 text-right whitespace-nowrap" onClick={(event) => event.stopPropagation()}>
-                  {readOnly ? null : (
-                    <TokenActionButtons
-                      token={token}
-                      status={status}
-                      onEdit={onEdit}
-                      onRevoke={onRevoke}
-                      onDelete={onDelete}
-                    />
-                  )}
-                </td>
-              </tr>
-            )
-          })}
-        </tbody>
-      </table>
-    </div>
+                </div>
+                <StatusBadge status={status} />
+              </div>
+              <div className="font-mono text-[11px] text-muted-foreground">
+                {token.prefix}
+                <span className="text-faint-foreground">_…</span>
+              </div>
+              <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-[11px] tabular-nums">
+                <span>
+                  expires <ExpiryCell token={token} status={status} soon={soon} now={now} />
+                </span>
+                <span>
+                  last used <When t={token.last_used_ms} now={now} empty="never" />
+                </span>
+              </div>
+              <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums">
+                <span>
+                  {typeof stats === "string" ? blank(stats) : fmtCount(stats.requests)} reqs
+                </span>
+                <span>
+                  {typeof stats === "string"
+                    ? blank(stats)
+                    : fmtCount(stats.prompt_tokens + stats.completion_tokens)}{" "}
+                  tok (24h)
+                </span>
+                {typeof stats !== "string" && stats.cache_hit_ratio != null ? (
+                  <span>{fmtPct(stats.cache_hit_ratio * 100, 1)} cache hit</span>
+                ) : null}
+              </div>
+              {readOnly ? null : (
+                <div className="flex flex-wrap items-center justify-end gap-1 border-t border-border/60 pt-2">
+                  <Button
+                    variant="ghost"
+                    className="px-2 text-[11px]"
+                    onClick={() => onEdit(token)}
+                  >
+                    Edit
+                  </Button>
+                  {status === "active" ? (
+                    <Button
+                      variant="ghost"
+                      className="px-2 text-[11px]"
+                      onClick={() => onRevoke(token)}
+                    >
+                      Revoke
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="ghost"
+                    className="px-2 text-[11px] hover:text-red-600 dark:hover:text-red-400"
+                    onClick={() => onDelete(token)}
+                  >
+                    Delete
+                  </Button>
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </>
   )
 }
 
@@ -669,31 +777,47 @@ export function TokenActionButtons({
   const size = labels ? "default" : "icon"
   const variant = labels ? "outline" : "ghost"
   return (
-    <>
-      <Button variant={variant} size={size} aria-label={`Edit ${token.name}`} title="Edit" onClick={() => onEdit(token)}>
-        <Pencil />
-        {labels ? "Edit" : null}
-      </Button>
+    <span className="inline-flex items-center gap-0.5">
       <Button
         variant={variant}
         size={size}
-        aria-label={`Revoke ${token.name}`}
-        title="Revoke"
-        disabled={status === "revoked"}
-        onClick={() => onRevoke(token)}
+        aria-label={`Edit ${token.name}`}
+        title={`Edit ${token.name}`}
+        onClick={() => onEdit(token)}
       >
-        <Ban />
-        {labels ? "Revoke" : null}
+        <Pencil />
+        {labels ? "Edit" : null}
       </Button>
-      <Button variant={variant} size={size} aria-label={`Delete ${token.name}`} title="Delete" onClick={() => onDelete(token)}>
-        <Trash2 />
-        {labels ? "Delete" : null}
-      </Button>
-    </>
+      <span className="border-border/80 ml-1 inline-flex items-center gap-0.5 border-l pl-1">
+        <Button
+          variant={variant}
+          size={size}
+          aria-label={`Revoke ${token.name}`}
+          title={status === "revoked" ? "Already revoked" : `Revoke ${token.name}`}
+          disabled={status === "revoked"}
+          className="hover:text-amber-600 dark:hover:text-amber-400"
+          onClick={() => onRevoke(token)}
+        >
+          <Ban />
+          {labels ? "Revoke" : null}
+        </Button>
+        <Button
+          variant={variant}
+          size={size}
+          aria-label={`Delete ${token.name}`}
+          title={`Delete ${token.name}`}
+          className="hover:text-red-600 dark:hover:text-red-400"
+          onClick={() => onDelete(token)}
+        >
+          <Trash2 />
+          {labels ? "Delete" : null}
+        </Button>
+      </span>
+    </span>
   )
 }
 
-/** Master / anonymous / rejected / deleted tokens over the same 24 h. */
+/** Master / anonymous / rejected / deleted keys over the same 24h. */
 function OtherPrincipals({ usage, tokens }: { usage: Map<string, StatsTotal>; tokens: ApiToken[] }) {
   const ids = useMemo(() => new Set(tokens.map((token) => token.id)), [tokens])
   const rows = [...usage.values()].filter(
@@ -702,7 +826,7 @@ function OtherPrincipals({ usage, tokens }: { usage: Map<string, StatsTotal>; to
   if (rows.length === 0) return null
   return (
     <div className="text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 px-1 text-[11px]">
-      <span className="text-faint-foreground">other principals, last 24 h:</span>
+      <span className="text-faint-foreground">other principals, last 24h:</span>
       {rows.map((total) => (
         <a key={total.key} href={detailHref(total.key)} className="font-mono underline-offset-2 hover:underline">
           {total.key} {fmtCount(total.requests)} req
