@@ -15,7 +15,7 @@ import { LoginScreen } from "@/components/LoginScreen"
 import { Meter } from "@/components/Meter"
 import { TabBar, useTabs, type TabDef } from "@/components/Tabs"
 import { TokenDetail } from "@/components/TokenDetail"
-import { TokensTab } from "@/components/TokensTab"
+import { ManagementTab, type ManagementSection } from "@/components/ManagementTab"
 import { UsageTab } from "@/components/UsageTab"
 import {
   Card,
@@ -127,11 +127,20 @@ const TABS: TabDef[] = [
   { id: "gpus", label: "GPUs" },
   { id: "system", label: "System" },
   { id: "usage", label: "Usage" },
-  { id: "tokens", label: "Tokens" },
+  { id: "management", label: "Management" },
 ]
 
-/** Tabs that read the accounting API rather than the machine-view sampler. */
-const ACCOUNTING_TABS = new Set(["usage", "tokens"])
+/** Tabs that read the accounting / management APIs rather than the machine-view sampler. */
+const ACCOUNTING_TABS = new Set(["usage", "management"])
+
+const MANAGEMENT_SECTIONS = new Set<ManagementSection>(["all", "models", "usage", "tokens"])
+
+function resolveTabHash(tab: string, sub: string): { active: string; sub: string } | null {
+  if (tab === "tokens") {
+    return sub ? { active: "management", sub: `token/${sub}` } : { active: "management", sub: "tokens" }
+  }
+  return null
+}
 
 /** Days of hourly history requested; the LB clamps to its own retention. */
 const HISTORY_DAYS = 30
@@ -232,8 +241,19 @@ function Dashboard({
   onSessionExpired: () => void
 }) {
   const [rangeSeconds, setRangeSeconds] = useState(3600)
-  const { active: tab, sub: tabSub, select: selectTab } = useTabs(TABS, "overview")
+  const { active: tab, sub: tabSub, select: selectTab } = useTabs(
+    TABS,
+    "overview",
+    resolveTabHash,
+  )
   const [usageToken, setUsageToken] = useState("")
+  const [usageModel, setUsageModel] = useState("")
+  const managementTokenId =
+    tab === "management" && tabSub.startsWith("token/") ? tabSub.slice("token/".length) : ""
+  const managementSection: ManagementSection =
+    tab === "management" && !managementTokenId && MANAGEMENT_SECTIONS.has(tabSub as ManagementSection)
+      ? (tabSub as ManagementSection)
+      : "all"
   const accountingTab = ACCOUNTING_TABS.has(tab)
   const { summary, series, error, mock } = useDashboardData(rangeSeconds)
   const { tokens, error: tokensError } = useTokenHistory(HISTORY_DAYS)
@@ -931,25 +951,40 @@ function Dashboard({
         <UsageTab
           tokenFilter={usageToken}
           onTokenFilter={setUsageToken}
+          modelFilter={usageModel}
+          onModelFilter={setUsageModel}
           onUnauthorized={onSessionExpired}
         />
       ) : null}
 
-      {tab === "tokens" && tabSub ? (
+      {tab === "management" && managementTokenId ? (
         // `#tokens/<principal>`: one token (or master / anonymous / rejected /
         // a deleted id) in detail. Keyed so a different id starts fresh.
         <TokenDetail
-          key={tabSub}
-          id={tabSub}
+          key={managementTokenId}
+          id={managementTokenId}
           onUnauthorized={onSessionExpired}
           onOpenUsage={(token) => {
             setUsageToken(token)
+            setUsageModel("")
             selectTab("usage")
           }}
         />
       ) : null}
 
-      {tab === "tokens" && !tabSub ? <TokensTab onUnauthorized={onSessionExpired} /> : null}
+      {tab === "management" && !managementTokenId ? (
+        <ManagementTab
+          section={managementSection}
+          onSectionChange={(next) => selectTab("management", next === "all" ? "" : next)}
+          topology={summary?.topology ?? []}
+          onOpenUsageModel={(model) => {
+            setUsageToken("")
+            setUsageModel(model)
+            selectTab("usage")
+          }}
+          onUnauthorized={onSessionExpired}
+        />
+      ) : null}
 
       <footer className="text-faint-foreground pb-4 pt-2 text-[11px]">
         Metrics are sampled and stored locally by the ramjet load balancer —

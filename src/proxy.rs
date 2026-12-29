@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::{
         Arc,
@@ -50,6 +50,10 @@ use crate::{
     long_prompt_lane::{self, LongPromptLaneOutcome},
     long_session::{LongSessionGuard, LongSessionObservation, LongSessions},
     metrics::Metrics,
+    model_aliases::{
+        ActiveRedirectView, ModelAliasStore, ModelUpstreamView, ModelsBackend,
+        ModelsOverviewResponse, ServedModelView,
+    },
     prefix_single_flight::{
         FlightScope, PrefixSingleFlight, PrefixSingleFlightConfig, PrefixSingleFlightGuard,
     },
@@ -190,6 +194,8 @@ struct Inner {
     failing_open: AtomicBool,
     /// Ingress authentication and per-principal usage accounting.
     accounting: Arc<Accounting>,
+    /// Static + runtime-managed model aliases and outage fallbacks.
+    model_aliases: Arc<ModelAliasStore>,
     /// Online per-upstream latency-gradient (GMSR/DLB) and error-folded cost model.
     latency_model: LatencyModel,
     /// Stable secret key used to derive opaque per-principal cache salts.
@@ -1103,6 +1109,10 @@ impl Proxy {
                 .map(|upstream| upstream.as_str().trim_end_matches('/').to_owned())
                 .collect(),
         ));
+        let model_aliases = Arc::new(ModelAliasStore::in_memory(
+            config.upstream_models.iter().cloned(),
+            config.model_aliases.clone(),
+        ));
         let latency_model = LatencyModel::new(upstream_count, config.route_latency_model);
         let cache_salt_secret = derive_cache_salt_secret(config.upstream_token.as_deref());
         let shadow_eval_sem =
@@ -1133,6 +1143,7 @@ impl Proxy {
                 upstream_liveness,
                 failing_open: AtomicBool::new(false),
                 accounting,
+                model_aliases,
                 latency_model,
                 cache_salt_secret,
                 shadow_eval_sem,
@@ -1154,6 +1165,138 @@ impl Proxy {
         Ok(())
     }
 
+    /// Replaces the default in-memory model alias store with a persisted one.
+    /// Must be called before the proxy is cloned into any server or task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the proxy has already been shared.
+    pub fn install_model_aliases(&mut self, store: Arc<ModelAliasStore>) -> anyhow::Result<()> {
+        Arc::get_mut(&mut self.inner)
+            .context("model aliases must be installed before the proxy is shared")?
+            .model_aliases = store;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn model_aliases(&self) -> &Arc<ModelAliasStore> {
+        &self.inner.model_aliases
+    }
+
+    #[must_use]
+    pub fn is_model_healthy(&self, model: &str) -> bool {
+        self.inner
+            .config
+            .upstream_models
+            .iter()
+            .enumerate()
+            .any(|(index, configured)| {
+                configured == model
+                    && self
+                        .inner
+                        .router
+                        .state(index)
+                        .is_some_and(|(_, _, _, healthy)| healthy)
+                    && !self.inner.router.drained(index)
+            })
+    }
+
+    /// Snapshot of configured served models, their live replica health, and
+    /// all static + managed aliases for the management API.
+    #[must_use]
+    pub fn models_overview(&self, can_manage: bool) -> ModelsOverviewResponse {
+        let multi_model = !self.inner.config.upstream_models.is_empty();
+        let mut order: Vec<&str> = Vec::new();
+        for model in &self.inner.config.upstream_models {
+            if !order.contains(&model.as_str()) {
+                order.push(model.as_str());
+            }
+        }
+        let models = order
+            .into_iter()
+            .map(|model_id| {
+                let mut upstreams = Vec::new();
+                let mut healthy_replicas = 0_usize;
+                let mut drained_replicas = 0_usize;
+                let mut inflight_total = 0_usize;
+                for (index, configured) in self.inner.config.upstream_models.iter().enumerate() {
+                    if configured != model_id {
+                        continue;
+                    }
+                    let (inflight, healthy) = self
+                        .inner
+                        .router
+                        .state(index)
+                        .map_or((0, false), |(inflight, _, _, healthy)| (inflight, healthy));
+                    let drained = self.inner.router.drained(index);
+                    if drained {
+                        drained_replicas += 1;
+                    }
+                    if healthy && !drained {
+                        healthy_replicas += 1;
+                    }
+                    inflight_total = inflight_total.saturating_add(inflight);
+                    upstreams.push(ModelUpstreamView {
+                        index,
+                        endpoint: self.inner.config.upstreams[index]
+                            .as_str()
+                            .trim_end_matches('/')
+                            .to_owned(),
+                        healthy,
+                        drained,
+                        inflight,
+                    });
+                }
+                let replicas = upstreams.len();
+                let status = if healthy_replicas == 0 {
+                    "unavailable"
+                } else if healthy_replicas < replicas {
+                    "degraded"
+                } else {
+                    "serving"
+                };
+                let active_redirect = self
+                    .inner
+                    .model_aliases
+                    .active_redirect_for(model_id, |m| self.is_model_healthy(m))
+                    .map(|(target, mode)| ActiveRedirectView { target, mode });
+                ServedModelView {
+                    id: model_id.to_owned(),
+                    replicas,
+                    healthy_replicas,
+                    drained_replicas,
+                    inflight: inflight_total,
+                    status,
+                    upstreams,
+                    active_redirect,
+                }
+            })
+            .collect();
+        ModelsOverviewResponse {
+            multi_model,
+            persisted: self.inner.model_aliases.persisted(),
+            can_manage,
+            models,
+            aliases: self.inner.model_aliases.list(|m| self.is_model_healthy(m)),
+        }
+    }
+}
+
+impl ModelsBackend for Proxy {
+    fn store(&self) -> &Arc<ModelAliasStore> {
+        &self.inner.model_aliases
+    }
+
+    fn overview(&self, can_manage: bool) -> ModelsOverviewResponse {
+        self.models_overview(can_manage)
+    }
+
+    fn is_model_healthy(&self, model: &str) -> bool {
+        Self::is_model_healthy(self, model)
+    }
+}
+
+impl Proxy {
     #[must_use]
     pub fn router(&self) -> &Arc<Router> {
         &self.inner.router
@@ -1542,7 +1685,11 @@ impl Proxy {
             self.inner.config.max_tokens_strip,
             &self.inner.router,
             prepare_tokenizer_body,
-            &self.inner.config.model_aliases,
+            |model| {
+                self.inner
+                    .model_aliases
+                    .resolve_model(model, |m| self.is_model_healthy(m))
+            },
             cache_salt.as_deref(),
             self.inner.config.cache_isolation_inject_salt,
         );
@@ -2530,10 +2677,15 @@ impl Proxy {
             );
             return json_error(StatusCode::BAD_GATEWAY, "model discovery unavailable");
         }
-        for (alias, target) in &self.inner.config.model_aliases {
-            if let Some(mut model) = models.get(target).cloned() {
+        let discovered: BTreeSet<String> = models.keys().cloned().collect();
+        for (alias, target) in self
+            .inner
+            .model_aliases
+            .effective_aliases_for_discovery(&discovered)
+        {
+            if let Some(mut model) = models.get(&target).cloned() {
                 model["id"] = Value::String(alias.clone());
-                models.insert(alias.clone(), model);
+                models.insert(alias, model);
             }
         }
         let encoded = serde_json::to_vec(&ModelListResponse {
@@ -6330,6 +6482,139 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn managed_alias_outage_fallback_and_legacy_routing() {
+        let mut urls = Vec::new();
+        let mut tasks = Vec::new();
+        for model in ["primary", "fallback"] {
+            let app = AxumRouter::new().fallback(any(move |request: Request<Body>| async move {
+                let response = if is_models_request(request.method(), request.uri()) {
+                    serde_json::json!({"object":"list","data":[{"id":model,"object":"model"}]})
+                } else {
+                    let bytes = to_bytes(request.into_body(), MAX_REQUEST_BODY)
+                        .await
+                        .unwrap();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["model"], model);
+                    serde_json::json!({"model":model,"choices":[]})
+                };
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(response.to_string()))
+                    .unwrap()
+            }));
+            let (url, task) = start_upstream(app).await;
+            urls.push(url);
+            tasks.push(task);
+        }
+        let joined = urls.iter().map(Url::as_str).collect::<Vec<_>>().join(",");
+        let config = Config::from_lookup(|key| match key {
+            "RJ_UPSTREAM" => Some(joined.clone()),
+            "RJ_UPSTREAM_MODELS" => Some("primary,fallback".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let proxy = proxy_for_config(config, Arc::from([]));
+
+        // Add an on_outage fallback from primary -> fallback and a legacy alias.
+        proxy
+            .model_aliases()
+            .create(
+                &crate::model_aliases::NewAlias {
+                    alias: "primary".to_owned(),
+                    target: "fallback".to_owned(),
+                    mode: crate::model_aliases::AliasMode::OnOutage,
+                    description: "outage cover".to_owned(),
+                },
+                1_760_000_000_000,
+                |m| proxy.is_model_healthy(m),
+            )
+            .unwrap();
+        proxy
+            .model_aliases()
+            .create(
+                &crate::model_aliases::NewAlias {
+                    alias: "legacy-v1".to_owned(),
+                    target: "primary".to_owned(),
+                    mode: crate::model_aliases::AliasMode::Always,
+                    description: "legacy".to_owned(),
+                },
+                1_760_000_000_000,
+                |m| proxy.is_model_healthy(m),
+            )
+            .unwrap();
+
+        // While primary is healthy, primary and legacy-v1 both hit upstream 0.
+        for model in ["primary", "legacy-v1"] {
+            let response = proxy
+                .serve(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/chat/completions")
+                        .body(Body::from(format!(
+                            r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-ramjet-upstream"], "0");
+            let _ = to_bytes(response.into_body(), 4096).await.unwrap();
+        }
+
+        // Primary goes down -> both primary and legacy-v1 transparently fail over to upstream 1.
+        proxy.inner.router.set_healthy(0, false);
+        for model in ["primary", "legacy-v1"] {
+            let response = proxy
+                .serve(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/chat/completions")
+                        .body(Body::from(format!(
+                            r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-ramjet-upstream"], "1");
+            let _ = to_bytes(response.into_body(), 4096).await.unwrap();
+        }
+
+        // Overview reflects the active redirect while primary is down.
+        let overview = proxy.models_overview(true);
+        let primary_view = overview.models.iter().find(|m| m.id == "primary").unwrap();
+        assert_eq!(primary_view.status, "unavailable");
+        assert_eq!(
+            primary_view
+                .active_redirect
+                .as_ref()
+                .map(|r| r.target.as_str()),
+            Some("fallback")
+        );
+
+        // Primary recovers -> traffic returns to upstream 0.
+        proxy.inner.router.set_healthy(0, true);
+        let response = proxy
+            .serve(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .body(Body::from(
+                        r#"{"model":"primary","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-ramjet-upstream"], "0");
+
         for task in tasks {
             task.abort();
         }

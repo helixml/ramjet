@@ -16,6 +16,7 @@ use ramjet::{
     kv_consumer::KvEventConsumers,
     machineview,
     metrics::Metrics,
+    model_aliases::{self, ModelAliasStore},
     proxy::Proxy,
     router::{Router as LocalityRouter, RouterConfig, RouterExtensions},
     snapshot_route::SnapshotRouteConsumers,
@@ -101,6 +102,17 @@ async fn main() -> anyhow::Result<()> {
         .context("initialize API token accounting")?,
     );
     proxy.install_accounting(Arc::clone(&accounting))?;
+    if let Some(state_dir) = accounting_settings.state_dir.as_deref() {
+        let model_aliases = Arc::new(
+            ModelAliasStore::load(
+                state_dir,
+                config.upstream_models.iter().cloned(),
+                config.model_aliases.clone(),
+            )
+            .context("initialize managed model aliases")?,
+        );
+        proxy.install_model_aliases(model_aliases)?;
+    }
     let ui_auth = UiAuth::from_env().context("invalid UI authentication configuration")?;
     if accounting.tokens_enabled() {
         ui_auth
@@ -165,13 +177,26 @@ async fn main() -> anyhow::Result<()> {
         metrics_api = metrics_api.merge(auth.protect(controller.router()));
     }
     // Usage names tokens, so it shares the dashboard's gate when one exists.
-    // Token management is only mounted behind it.
+    // Token management and model alias mutations are only mounted behind it.
+    let models_backend = Arc::new(proxy.clone());
     metrics_api = if let Some(auth) = &ui_auth {
         metrics_api
             .merge(auth.protect(accounting.usage_router()))
             .merge(auth.protect(accounting.tokens_router()))
+            .merge(auth.protect(model_aliases::read_router(
+                Arc::clone(&models_backend) as Arc<dyn model_aliases::ModelsBackend>,
+                true,
+            )))
+            .merge(auth.protect(model_aliases::manage_router(
+                models_backend as Arc<dyn model_aliases::ModelsBackend>,
+            )))
     } else {
-        metrics_api.merge(accounting.usage_router())
+        metrics_api
+            .merge(accounting.usage_router())
+            .merge(model_aliases::read_router(
+                models_backend as Arc<dyn model_aliases::ModelsBackend>,
+                false,
+            ))
     };
     let api_listener = TcpListener::bind(config.api_addr)
         .await

@@ -92,23 +92,23 @@ export function TopBar({
   onLogout?: () => void
 }) {
   return (
-    <header className="flex items-center justify-between gap-3">
-      <div className="flex items-center gap-2.5">
+    <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <div className="flex min-w-0 items-center gap-2">
         <h1>
           <Wordmark />
         </h1>
         {hostname ? <Badge variant="outline">{hostname}</Badge> : null}
-        {mock ? <Badge>mock data</Badge> : null}
+        {mock ? <Badge className="whitespace-nowrap">mock data</Badge> : null}
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
         <a
           href="/metrics"
           target="_blank"
           rel="noreferrer"
-          className="text-muted-foreground hover:bg-accent hover:text-accent-foreground inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors"
+          className="text-muted-foreground hover:bg-accent hover:text-accent-foreground inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors sm:px-2.5"
         >
           <Activity aria-hidden className="size-3.5" />
-          Prometheus
+          <span className="hidden sm:inline">Prometheus</span>
         </a>
         <span className="text-muted-foreground flex items-center gap-1.5 text-[11px]">
           <span

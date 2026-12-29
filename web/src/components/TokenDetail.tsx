@@ -173,10 +173,10 @@ export function TokenDetail({
   return (
     <div className="flex flex-col gap-3">
       <a
-        href="#tokens"
+        href="#management/tokens"
         className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 self-start text-xs"
       >
-        <ArrowLeft className="size-3.5" /> all tokens
+        <ArrowLeft className="size-3.5" /> API keys
       </a>
 
       <Card>

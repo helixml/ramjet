@@ -273,33 +273,36 @@ impl PreparedRequest {
             threshold,
             router,
             prepare_tokenizer_body,
-            aliases,
+            |model| aliases.get(model).cloned(),
             None,
             false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_options(
+    pub(crate) fn with_options<F>(
         endpoint: Endpoint,
         raw: Bytes,
         threshold: i64,
         router: &Router,
         prepare_tokenizer_body: bool,
-        aliases: &BTreeMap<String, String>,
+        resolve_model: F,
         cache_salt: Option<&str>,
         inject_cache_salt: bool,
-    ) -> Self {
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let parsed = serde_json::from_slice::<Value>(&raw).ok();
         let (body, object, output_limit, requested_model) = match parsed {
             Some(Value::Object(mut object)) => {
                 let alias_target = object
                     .get("model")
                     .and_then(Value::as_str)
-                    .and_then(|model| aliases.get(model));
+                    .and_then(&resolve_model);
                 let alias_changed = alias_target.is_some();
                 if let Some(target) = alias_target {
-                    object.insert("model".to_owned(), Value::String(target.clone()));
+                    object.insert("model".to_owned(), Value::String(target));
                 }
                 let mut salt_changed = false;
                 if inject_cache_salt
@@ -1033,7 +1036,7 @@ mod tests {
             100_000,
             &router,
             false,
-            &BTreeMap::new(),
+            |_| None,
             Some("derived-salt-a"),
             true,
         );
@@ -1043,7 +1046,7 @@ mod tests {
             100_000,
             &router,
             false,
-            &BTreeMap::new(),
+            |_| None,
             Some("derived-salt-b"),
             true,
         );
