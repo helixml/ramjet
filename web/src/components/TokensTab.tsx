@@ -191,7 +191,7 @@ export function TokensTab({
 
       {created ? <SecretPanel created={created} onDismiss={() => setCreated(null)} /> : null}
 
-      {list.missing ? null : (
+      {list.missing ? <OtherPrincipals usage={lookup.byKey} tokens={tokens} /> : (
         <Card>
           <CardHeader className="flex-row flex-wrap items-start justify-between gap-2">
             <div className="flex flex-col gap-1">
@@ -210,13 +210,18 @@ export function TokensTab({
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
             {tokens.length === 0 ? (
-              <div className="flex flex-col items-center gap-2 py-8 text-center">
-                <KeyRound className="text-faint-foreground size-6" />
-                <div className="text-muted-foreground text-xs">
-                  Mint an API key per client so its usage, cache hit ratio, and latency can be
-                  told apart from everyone else's.
+              <>
+                <div className="flex flex-col items-center gap-2 py-8 text-center">
+                  <KeyRound className="text-faint-foreground size-6" />
+                  <div className="text-muted-foreground text-xs">
+                    Mint an API key per client so its usage, cache hit ratio, and latency can be
+                    told apart from everyone else's.
+                  </div>
                 </div>
-              </div>
+                <div className="border-t border-border/60 pt-2">
+                  <OtherPrincipals usage={lookup.byKey} tokens={tokens} />
+                </div>
+              </>
             ) : (
               <>
                 <div className="flex flex-wrap items-center gap-2">

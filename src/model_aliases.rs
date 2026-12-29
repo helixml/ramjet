@@ -361,31 +361,35 @@ impl ModelAliasStore {
         }
 
         let _persist = self.persist.lock();
-        let mut managed = self.managed.write();
-        if managed.contains_key(&alias) {
-            return Err(AliasError::Conflict(format!(
-                "alias '{alias}' already exists"
-            )));
-        }
-        if managed.len() >= MAX_MANAGED_ALIASES {
-            return Err(AliasError::Full);
-        }
-        if would_create_cycle(&self.static_aliases, &managed, &alias, &target) {
-            return Err(AliasError::Invalid(format!(
-                "routing '{alias}' to '{target}' would create a cycle"
-            )));
-        }
-        let stored = StoredAlias {
-            alias: alias.clone(),
-            target,
-            mode: input.mode,
-            description,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
+        let (stored, next) = {
+            let managed = self.managed.read();
+            if managed.contains_key(&alias) {
+                return Err(AliasError::Conflict(format!(
+                    "alias '{alias}' already exists"
+                )));
+            }
+            if managed.len() >= MAX_MANAGED_ALIASES {
+                return Err(AliasError::Full);
+            }
+            if would_create_cycle(&self.static_aliases, &managed, &alias, &target) {
+                return Err(AliasError::Invalid(format!(
+                    "routing '{alias}' to '{target}' would create a cycle"
+                )));
+            }
+            let stored = StoredAlias {
+                alias: alias.clone(),
+                target,
+                mode: input.mode,
+                description,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            let mut next = managed.clone();
+            next.insert(alias, stored.clone());
+            (stored, next)
         };
-        let mut next = managed.clone();
-        next.insert(alias.clone(), stored.clone());
         self.write_snapshot(&next)?;
+        let mut managed = self.managed.write();
         *managed = next;
         Ok(self.build_managed_view(&stored, &managed, &is_model_healthy))
     }
@@ -411,48 +415,52 @@ impl ModelAliasStore {
             )));
         }
         let _persist = self.persist.lock();
-        let mut managed = self.managed.write();
-        let existing = managed.get(alias).ok_or(AliasError::NotFound)?.clone();
-        let target = match patch.target {
-            Some(target) => validate_model_id(&target, "target")?,
-            None => existing.target.clone(),
+        let (updated, next) = {
+            let managed = self.managed.read();
+            let existing = managed.get(alias).ok_or(AliasError::NotFound)?.clone();
+            let target = match patch.target {
+                Some(target) => validate_model_id(&target, "target")?,
+                None => existing.target.clone(),
+            };
+            let mode = patch.mode.unwrap_or(existing.mode);
+            let description = match patch.description {
+                Some(description) => validate_description(&description)?,
+                None => existing.description.clone(),
+            };
+            if !self.canonical_models.contains(&target) {
+                return Err(AliasError::Invalid(format!(
+                    "target model '{target}' is not a configured served model"
+                )));
+            }
+            if alias == target {
+                return Err(AliasError::Invalid(
+                    "alias and target model must be different".to_owned(),
+                ));
+            }
+            if mode == AliasMode::OnOutage && !self.canonical_models.contains(alias) {
+                return Err(AliasError::Invalid(format!(
+                    "on_outage fallback requires '{alias}' to be a configured served model; use always for legacy aliases"
+                )));
+            }
+            if would_create_cycle(&self.static_aliases, &managed, alias, &target) {
+                return Err(AliasError::Invalid(format!(
+                    "routing '{alias}' to '{target}' would create a cycle"
+                )));
+            }
+            let updated = StoredAlias {
+                alias: existing.alias,
+                target,
+                mode,
+                description,
+                created_at_ms: existing.created_at_ms,
+                updated_at_ms: now_ms,
+            };
+            let mut next = managed.clone();
+            next.insert(alias.to_owned(), updated.clone());
+            (updated, next)
         };
-        let mode = patch.mode.unwrap_or(existing.mode);
-        let description = match patch.description {
-            Some(description) => validate_description(&description)?,
-            None => existing.description.clone(),
-        };
-        if !self.canonical_models.contains(&target) {
-            return Err(AliasError::Invalid(format!(
-                "target model '{target}' is not a configured served model"
-            )));
-        }
-        if alias == target {
-            return Err(AliasError::Invalid(
-                "alias and target model must be different".to_owned(),
-            ));
-        }
-        if mode == AliasMode::OnOutage && !self.canonical_models.contains(alias) {
-            return Err(AliasError::Invalid(format!(
-                "on_outage fallback requires '{alias}' to be a configured served model; use always for legacy aliases"
-            )));
-        }
-        if would_create_cycle(&self.static_aliases, &managed, alias, &target) {
-            return Err(AliasError::Invalid(format!(
-                "routing '{alias}' to '{target}' would create a cycle"
-            )));
-        }
-        let updated = StoredAlias {
-            alias: existing.alias,
-            target,
-            mode,
-            description,
-            created_at_ms: existing.created_at_ms,
-            updated_at_ms: now_ms,
-        };
-        let mut next = managed.clone();
-        next.insert(alias.to_owned(), updated.clone());
         self.write_snapshot(&next)?;
+        let mut managed = self.managed.write();
         *managed = next;
         Ok(self.build_managed_view(&updated, &managed, &is_model_healthy))
     }
@@ -469,14 +477,17 @@ impl ModelAliasStore {
             )));
         }
         let _persist = self.persist.lock();
-        let mut managed = self.managed.write();
-        if !managed.contains_key(alias) {
-            return Err(AliasError::NotFound);
-        }
-        let mut next = managed.clone();
-        next.remove(alias);
+        let next = {
+            let managed = self.managed.read();
+            if !managed.contains_key(alias) {
+                return Err(AliasError::NotFound);
+            }
+            let mut next = managed.clone();
+            next.remove(alias);
+            next
+        };
         self.write_snapshot(&next)?;
-        *managed = next;
+        *self.managed.write() = next;
         Ok(())
     }
 
