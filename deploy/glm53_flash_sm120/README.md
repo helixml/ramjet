@@ -1,5 +1,13 @@
 # GLM-5.3-Flash SM120 TP2 replicas
 
+> **Current state (2026-12-29):** only `glm53sm120-b` (GPUs 4-5,
+> `127.0.0.1:8062`) is active behind Ramjet, as upstream 0 of the reshaped
+> NemoChonk topology. `glm53sm120-c` (GPUs 6-7) and `d`/`e` (GPUs 0-3) are
+> stopped, not removed, for rollback; their NemoChonk replacements are
+> `deploy/nemochonk_nano_95b` (GPU 6/7) and `deploy/nemochonk_flash_422b`
+> (GPUs 0-3). Start only `glm53sm120-b` for normal serving; the historical
+> four-replica notes below describe the stopped candidates/rollback path.
+
 This is the independently managed node06 deployment contract for two
 community-qualified SGLang v0.4.3 TP2 replicas. It deliberately contains no
 Ramjet service. Qwen A continues serving on GPUs 0-3, GLM B owns GPUs 4-5 at

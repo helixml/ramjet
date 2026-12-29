@@ -36,14 +36,23 @@ class QwenGlmKevDeployTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.validator.validate(changed)
 
-    def test_long_prompt_lane_is_off_but_names_the_second_glm_replica(self):
+    def test_long_prompt_lane_is_off_but_names_the_flash_422b_tp4_replica(self):
         environment = self.document["services"]["ds4-loadbalancer"]["environment"]
         self.assertEqual(environment["RJ_ROUTE_LONG_PROMPT_BYTES"], "0")
         lanes = environment["RJ_ROUTE_LONG_PROMPT_UPSTREAMS"].split(",")
         upstreams = environment["RJ_UPSTREAM"].split(",")
         self.assertEqual(
+            upstreams,
+            [
+                "http://glm53sm120-b:8000",
+                "http://nemochonk-flash-422b:8000",
+                "http://nemochonk-nano-95b-preview:8000",
+                "http://nemochonk-nano-95b-uncensored:8000",
+            ],
+        )
+        self.assertEqual(
             [upstream for upstream, lane in zip(upstreams, lanes) if lane == "lane"],
-            ["http://glm53sm120-c:8000"],
+            ["http://nemochonk-flash-422b:8000"],
         )
 
     def test_long_prompt_lane_render_is_fail_closed(self):
@@ -52,8 +61,8 @@ class QwenGlmKevDeployTests(unittest.TestCase):
             ("RJ_ROUTE_LONG_PROMPT_BYTES", "600k"),
             ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", None),
             ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,lane"),
-            ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,-,-,-,-,-"),
-            ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,-,-,-,-,-,lane"),
+            ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,-,-"),
+            ("RJ_ROUTE_LONG_PROMPT_UPSTREAMS", "-,-,-,-,lane"),
         ):
             changed = copy.deepcopy(self.document)
             environment = changed["services"]["ds4-loadbalancer"]["environment"]
@@ -74,13 +83,13 @@ class QwenGlmKevDeployTests(unittest.TestCase):
         self.assertEqual(environment["RJ_ROUTE_LONG_SESSION_TOKENS"], "48000")
         self.assertEqual(
             environment["RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS"],
-            "500000,500000,772480,772480,779328,779328",
+            "500000,2869893,5230543,5230543",
         )
         for key, value in (
             ("RJ_ROUTE_LONG_SESSION_TOKENS", None),
             ("RJ_ROUTE_LONG_SESSION_TOKENS", "100k"),
             ("RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS", "20000"),
-            ("RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS", "500000,500000"),
+            ("RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS", "500000,2869893"),
         ):
             changed = copy.deepcopy(self.document)
             environment = changed["services"]["ds4-loadbalancer"]["environment"]

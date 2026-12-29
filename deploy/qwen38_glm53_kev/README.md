@@ -1,66 +1,75 @@
-# GLM-5.3 + Qwen4 on node06 (the `qwen38_glm53_kev` project)
+# node06 multi-model load balancer (the `qwen38_glm53_kev` project)
 
-**Current shape (2026-12-04).** This Compose project owns only Ramjet, in
-front of two stock GLM-5.3-Flash TP2 replicas on GPUs 4-7 (`glm53sm120-b`/`-c`),
-two Qwen4-35B-A3B TP1 replicas on GPUs 0-1 (`qwen4-sg-e0`/`e1`, managed by
-`deploy/qwen4_35b_a3b/docker-compose.yaml`), and two Cyber-Frost-35B TP1
-replicas on GPUs 2-3 (`cyber-frost-35b-a`/`b`, managed by
-`deploy/cyber_frost_35b/docker-compose.yaml`; model name `cyber-frost-35b`).
-`zero-cool-mini-a`/`b` and `qwen4-sg-e2`/`e3` are stopped (not removed) so
-either prior GPU 2-3 topology is a quick rollback away; `glm53sm120-d`/`-e`
-are likewise stopped for a 4× TP2 GLM-5.3 rollback. `RJ_MODEL_ALIASES` keeps
-`glm-5.3-flash-uncensored` as an alias of the stock GLM pool.
-The `qwen3.8-flash-next` alias was removed on 2026-11-10; requests for that
-model get `404`.
+This Compose project owns only Ramjet (`ds4-loadbalancer`), the API and
+front-door router for node06. Since the 2026-12-29 NemoChonk reshaping it
+fronts **four** engines, one per row:
 
-Long-conversation placement is on (`RJ_ROUTE_LONG_SESSION_TOKENS=48000`,
-capacities `500000` per GLM replica, `772480` per Qwen4 TP1 replica, and
-`779328` per Cyber-Frost-35B TP1 replica).
-A conversation of at least 48k tokens is moved off a replica whose modelled
-long residents would overflow its KV pool, and the prefix-index blocks of a
-conversation the model evicts stop attracting traffic. Watch
-`ramjet_route_long_session_total{outcome}` and
-`ramjet_route_long_session_resident_tokens`; roll back with
-`RJ_ROUTE_LONG_SESSION_TOKENS=0`.
+| Order | Upstream | Project / service | GPUs | Loopback API | Served model ID |
+|---|---|---|---|---|---|
+| 0 | `glm53sm120-b` | `glm53_flash_sm120` | 4-5 | `:8062` | `glm-5.3-flash` (alias `glm-5.3-flash-uncensored`) |
+| 1 | `nemochonk-flash-422b` | `nemochonk_flash_422b` | 0-3 | `:8071` | `nemochonk-flash-422b-preview` |
+| 2 | `nemochonk-nano-95b-preview` | `nemochonk_nano_95b` | 6 | `:8072` | `nemochonk-nano-95b-preview` |
+| 3 | `nemochonk-nano-95b-uncensored` | `nemochonk_nano_95b` | 7 | `:8073` | `nemochonk-nano-95b-uncensored` |
+
+All four are `openai`-profile upstreams. `RJ_MODEL_ALIASES` keeps
+`glm-5.3-flash-uncensored` as an alias of the stock GLM pool. The previous
+topology's containers (`glm53sm120-c`/`d`/`e`, `qwen4-sg-e0`/`e1`,
+`cyber-frost-35b-a`/`b`, `zero-cool-mini-a`/`b`) are **stopped, not removed**,
+so a rollback needs only `docker start` of the old engines plus the previous LB
+Compose render. Do not prune them while they remain the rollback path.
+
+Long-conversation placement is on (`RJ_ROUTE_LONG_SESSION_TOKENS=48000`) with
+the measured KV capacities below. A conversation of at least 48k tokens is
+moved off a replica whose modelled long residents would overflow its KV pool.
+
+| Upstream | GPU KV capacity tokens | L3 NVMe capacity tokens |
+|---|---|---|
+| `glm53sm120-b` | 500,000 | 4,000,000 (150G HiCache) |
+| `nemochonk-flash-422b` | 2,869,893 | none |
+| `nemochonk-nano-95b-preview` | 5,230,543 | none |
+| `nemochonk-nano-95b-uncensored` | 5,230,543 | none |
+
+Calibrated saturation prefill rates are `12000,24000,16000,16000` tok/s, using
+`RJ_ROUTE_POLICY=sticky_until_saturated` (`max_ttft_penalty_ms=1000`,
+`affinity_threshold=0.35`) and `RJ_ROUTE_ADAPTIVE_COST_MODE=enforce`.
+`RJ_CACHE_ISOLATION=principal` with injected `cache_salt` isolates minted
+`rjk_*` principals, and `RJ_ROUTE_AFFINITY_HORIZON_MODE=enforce` fills L1/L3
+capacity before spilling. `RJ_MACHINEVIEW_UPSTREAM_GPUS` maps the four
+upstreams to `4,5;0,1,2,3;6;7`.
+
+The long-prompt lane is **off** by default (`RJ_ROUTE_LONG_PROMPT_BYTES=0`).
+If a positive byte threshold (e.g. `600000`, roughly 150k tokens) is enabled,
+`RJ_ROUTE_LONG_PROMPT_UPSTREAMS=--,lane,-,-` sends those requests only to
+`nemochonk-flash-422b` while it is serving. `ramjet_route_long_prompt_total`
+counts `lane` versus `fallback` decisions.
 
 Inference routing upgrades are enabled (2026-12-14, qualified in
-`EXPERIMENTS.md`):
-- `RJ_ROUTE_POLICY=sticky_until_saturated` with calibrated per-replica peak
-  prefill throughput (`12000,12000,16000,16000,16000,16000` tok/s),
-  `max_ttft_penalty_ms=1000`, and `affinity_threshold=0.35`. Rollback:
-  `RJ_ROUTE_POLICY=linear`.
-- `RJ_CACHE_ISOLATION=principal` + `RJ_CACHE_ISOLATION_INJECT_SALT=true`
-  isolating minted `rjk_*` principals in prefix routing and forwarding an
-  opaque `cache_salt`. Rollback: `RJ_CACHE_ISOLATION=off`.
-- `RJ_ROUTE_ADAPTIVE_COST_MODE=enforce` (GMSR/DLB marginal latency + probe RTT
-  + time-decayed EWMA error cost) and `RJ_UPSTREAM_WARMUP_RAMP_SECONDS=60`
-  (decaying post-recovery virtual load bias). Rollback:
-  `RJ_ROUTE_ADAPTIVE_COST_MODE=off` / `RJ_UPSTREAM_WARMUP_RAMP_SECONDS=0`.
-- Two-tier fill horizon (`RJ_ROUTE_AFFINITY_HORIZON_MODE=enforce`,
-  `RJ_ROUTE_AFFINITY_HORIZON_SOURCE=fill`, L1 capacities matching each engine's
-  GPU pool and `4000000`-token L3 NVMe HiCache horizon on `glm53sm120-b`/`-c`
-  at `0.5×` credit). Rollback: `RJ_ROUTE_AFFINITY_HORIZON_MODE=off`.
-
-Kev-small was removed on 2026-10-07; the history below describes the original four-upstream
-rollout.
+`EXPERIMENTS.md`), including `RJ_UPSTREAM_WARMUP_RAMP_SECONDS=60` and
+`RJ_ROUTE_AFFINITY_HORIZON_MODE=enforce`. Rollbacks for each knob are the
+corresponding `off`/`0` values in `docker-compose.yaml`.
 
 ## API authentication lives in Ramjet
 
 `RJ_API_TOKENS_MODE=on`: Ramjet answers `401` itself unless a request carries
-the master token (the same bearer clients always sent; it is also
-`RJ_UPSTREAM_TOKEN`) or a minted `rjk_*` token, which it exchanges for the
-master bearer before dispatch. Caddy no longer checks the bearer; it only
-proxies `/v1/*`. The GLM engines do not check keys, so Ramjet must never run
-with tokens `off` while Caddy passes requests through. Token hashes and the
-per-token usage store live in root-owned mode-0700 `/var/lib/ramjet-api`.
+the master token (also `RJ_UPSTREAM_TOKEN`) or a minted `rjk_*` token, which it
+exchanges for the master bearer before dispatch. Caddy no longer checks the
+bearer; it only proxies `/v1/*`. The engines do not check keys, so Ramjet must
+never run with tokens `off` while Caddy passes requests through. Token hashes
+and the per-token usage store live in root-owned mode-0700 `/var/lib/ramjet-api`.
 Manage tokens from the dashboard (`http://100.71.239.115:8007/ui/#tokens`) or
 `POST /api/tokens` with the UI token; contract in `docs/api-tokens.md`.
 
-Recreate the LB in place (hold the deployment lock; the container belongs to
-the project created by the 2026-10-03 alias rollout, and the protected values
-come from the Qwen directory's `.env`):
+## Recreate the load balancer
+
+The running container belongs to Compose project
+`qwen_alias_release_20261003t081601z`; node06's copy pins the immutable LB image
+literally, while protected values come from the Qwen directory's `.env`. Read
+the live config-file label first and render/diff before mutating:
 
 ```bash
+ssh node06 'docker inspect ds4-loadbalancer \
+  --format "{{index .Config.Labels \"com.docker.compose.project.config_files\"}}"'
+
 cd /home/luke/inference/qwen38_glm53_kev
 flock --nonblock /run/lock/ramjet-node06-deployment.lock \
   docker compose -p qwen_alias_release_20261003t081601z \
@@ -68,68 +77,29 @@ flock --nonblock /run/lock/ramjet-node06-deployment.lock \
     -f docker-compose.yaml up -d --no-deps ds4-loadbalancer
 ```
 
-Without `-p` Compose derives project `qwen38_glm53_kev` and fails on the
-existing container name instead of recreating it. Rollback evidence and the
-2026-10-20 rollout are in `EXPERIMENTS.md`.
+Never recreate with a partial `-f` list. Roll back by restoring the prior
+`docker-compose.pre-nemochonk-20261229.yaml` render or the previously accepted
+immutable `LB_IMAGE=repository:tag@sha256:digest`. The LB is stateless; swapping
+it never touches engine KV caches.
 
-## Original rollout (2026-09)
-
-This deployment kept one Ramjet instance in front of four upstreams:
-
-- Qwen3.8-Flash-Next TP4 on GPUs 0-3 (`openai`).
-- Two GLM-5.3-Flash TP2 replicas on GPUs 4-7 (`openai`).
-- Kev-0.8B co-located on GPU 3 (`systemone`).
-
-`RJ_UPSTREAM_MODELS` and `RJ_UPSTREAM_APIS` are intersected before dispatch.
-OpenAI requests cannot reach Kev, and `/v1/systemone` requests cannot reach
-Qwen or GLM. Public `GET /v1/models` stays OpenAI-compatible and lists only
-Qwen and GLM; Kev's private readiness probe validates its native
-`{"models": [...]}` response.
-
-Kev is built from source commit
-`5e94a28818cfd3d0ec9b8bca046dc8db0d79a704`, serves adapter revision
-`54f4f8777356cd5bbbb6c6919c657f26e6f2f6d8`, and uses the base revision
-recorded by that checkpoint. The derivative image changes only the bind host:
-upstream's loopback default remains intact, while `KEV_HOST=0.0.0.0` binds
-inside `ramjet_kev_systemone`, a fixed internal-only Docker network. No Kev
-port is published. The runtime is non-root, read-only, and offline after the
-pinned Hugging Face cache has been populated.
-
-The long-prompt lane is off by default (`RJ_ROUTE_LONG_PROMPT_BYTES=0`).
-Setting a positive threshold, for example 600,000 bytes (roughly 150k tokens),
-routes larger request bodies only to `glm53sm120-c` while it is serving, and
-`ramjet_route_long_prompt_total` counts `lane` versus `fallback` decisions.
-It was on from 2026-09-25 to 2026-09-26 and was turned off after a replay:
-two concurrent ~290k-token conversations do not fit `glm53sm120-c`'s
-500k-token KV pool together, so both re-read about half their prompt on every
-turn (23-30s instead of about 4s) and every other session on `c` lost its
-cache. With the per-path snapshot cap on the GLM replicas, one long prompt no
-longer evicts other sessions, so ordinary routing, which spreads concurrent
-long conversations across both replicas, is better. The lane needs an LB
-image that includes it; older images ignore both variables.
-
-## Validate and build
+## Validate
 
 ```bash
 python3 deploy/qwen38_glm53_kev/validate-compose.py
-bash -n deploy/qwen38_glm53_kev/node06-rollout.sh
-KEV_SOURCE_DIR=/path/to/kev deploy/qwen38_glm53_kev/build-kev-image.sh
+python3 deploy/nemochonk_flash_422b/validate-compose.py
+python3 deploy/nemochonk_nano_95b/validate-compose.py
 ```
 
-The Kev builder requires a clean checkout at the exact source revision. Push
-both candidate images, resolve their registry digests, and use only
-`tag@sha256:digest` references for rollout.
+The validators fail closed on the upstream/model/API maps, long-session and
+long-prompt-lane invariants, external network set, API-token authority,
+read-only host telemetry mount, utility-only GPU capability, and the new
+engines' immutable image/checkpoint/GPU layout.
 
-## Rollout and rollback
+## History
 
-Copy this directory to node06 and run `node06-rollout.sh` through the node's
-thermal guard with `LB_IMAGE` and `KEV_IMAGE` set. The script holds the common
-deployment lock, starts and directly warms Kev, proves a Ramjet canary on
-alternate loopback ports, verifies both API families and cross-family 404s,
-then replaces only the stateless LB. Qwen and GLM are never recreated.
-
-The successful script prints the stopped, byte-identical rollback container.
-To roll back, remove the new `ds4-loadbalancer`, rename that container back to
-`ds4-loadbalancer`, start it, and bring down the
-`qwen38_glm53_kev_runtime` Compose project. Keep the model cache; it contains
-only public pinned model artifacts and makes a later retry fast.
+Kev-small was removed on 2026-10-07. From 2026-12-04 until 2026-12-29 this LB
+fronted six SGLang upstreams (2× GLM-5.3 TP2, 2× Qwen4-35B-A3B TP1, 2×
+Cyber-Frost-35B TP1). The 2026-12-29 reshape keeps one GLM TP2 pair on GPUs 4-5
+and puts NemoChonk Flash-422B TP4 on GPUs 0-3 plus both NemoChonk Nano-95B TP1
+variants on GPUs 6 and 7. The old six-upstream render is backed up on node06 as
+`docker-compose.pre-nemochonk-20261229.yaml`.

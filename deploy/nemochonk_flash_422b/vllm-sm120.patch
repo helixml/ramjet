@@ -1,0 +1,118 @@
+diff --git a/README.md b/README.md
+index 87bda03..49dd2a2 100644
+--- a/README.md
++++ b/README.md
+@@ -84,6 +84,7 @@ Both **NVIDIA Blackwell** (`SM100` / `SM103`) and **NVIDIA Hopper** (`SM90`) GPU
+ 
+ - **Blackwell (recommended):** unlocks FlashInfer CuTe-DSL W4A8 MoE kernels, compiled FlashMLA SM100 sparse-MQA kernels, and cuDNN Frost GDP prefill for maximum throughput.
+ - **Hopper:** runs MXFP4 routed experts through Humming kernels, sparse-MQA through Triton kernels, and GDP through FLA.
++- **Consumer Blackwell (`SM120` / `SM121`, e.g. DGX Spark, RTX PRO 6000), experimental:** takes the Hopper paths. Build with `TORCH_CUDA_ARCH_LIST="12.0;12.1"`.
+ 
+ ### Software
+ 
+diff --git a/tests/models/mistral/test_mistral_large5.py b/tests/models/mistral/test_mistral_large5.py
+index 822fc32..2fa9088 100644
+--- a/tests/models/mistral/test_mistral_large5.py
++++ b/tests/models/mistral/test_mistral_large5.py
+@@ -1127,6 +1127,26 @@ def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatc
+     assert hopper.model_config.multimodal_config.mm_encoder_attn_backend is None
+ 
+ 
++def test_ml5_read_tensor_names_local_dir_without_runai(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
++):
++    """Local checkpoint scans read safetensors headers without runai."""
++    from safetensors.torch import save_file
++
++    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
++
++    save_file(
++        {"weight": torch.zeros(1)},
++        str(tmp_path / "consolidated-00001-of-00001.safetensors"),
++    )
++
++    def fail_list_safetensors(*_args: Any, **_kwargs: Any) -> list[str]:
++        raise AssertionError("list_safetensors must not be called for local dirs")
++
++    monkeypatch.setattr(fp8_scales, "list_safetensors", fail_list_safetensors)
++    assert fp8_scales._read_tensor_names(str(tmp_path)) == frozenset({"weight"})
++
++
+ def test_ml5_packed_mxfp4_auto_selects_without_user_quantization():
+     """Packed MXFP4 checkpoints must auto-select the ML5 MXFP4 quant method when
+     `--quantization` is omitted instead of being hijacked to `modelopt_mxfp8`."""
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py b/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
+index 8b1ac66..1ff3c1f 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/fp8_scales.py
+@@ -200,12 +200,19 @@ def _has_fp8_weight_scales(
+ 
+ def _read_tensor_names(checkpoint: str) -> frozenset[str]:
+     """Read tensor names from local or object-storage safetensors headers."""
+-    paths = [
+-        path
+-        for path in list_safetensors(path=checkpoint)
+-        if Path(path).match("consolidated*.safetensors")
+-        or Path(path).match("*.safetensors")
+-    ]
++    checkpoint_path = Path(checkpoint)
++    if checkpoint_path.is_dir():
++        paths = [
++            str(path)
++            for path in sorted(checkpoint_path.glob("*.safetensors"))
++        ]
++    else:
++        paths = [
++            path
++            for path in list_safetensors(path=checkpoint)
++            if Path(path).match("consolidated*.safetensors")
++            or Path(path).match("*.safetensors")
++        ]
+     if not paths:
+         raise FileNotFoundError(f"No safetensors files in {checkpoint}")
+ 
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+index 629bfe1..f38d0c6 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+@@ -262,7 +262,10 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
+             quant_config is not None
+             and moe_config.moe_backend == "auto"
+             and current_platform.is_cuda()
+-            and current_platform.is_device_capability(90)
++            and (
++                current_platform.is_device_capability(90)
++                or current_platform.is_device_capability_family(120)
++            )
+         ):
+             moe_config.moe_backend = "humming"
+         if (
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
+index e4a370f..0fe04a4 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py
+@@ -499,7 +499,10 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
+         self, layer: torch.nn.Module, prefix: str
+     ) -> QuantizeMethodBase | None:
+         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
+-            if current_platform.is_device_capability(90):
++            # SM12x (GB10, RTX PRO) take the Hopper path: Humming, W4A16.
++            if current_platform.is_device_capability(
++                90
++            ) or current_platform.is_device_capability_family(120):
+                 if self.packed_routed_experts:
+                     return Mxfp4MoEMethod(moe=layer.moe_config)
+                 return MistralHopperOnlineMxfp4MoEMethod(moe=layer.moe_config)
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+index e545bc6..6c6fcaf 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+@@ -225,7 +225,7 @@ class MistralSparseMQABackend(AttentionBackend):
+ 
+     @classmethod
+     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
+-        return capability.major in (9, 10)
++        return capability.major in (9, 10, 12)
+ 
+     @classmethod
+     def is_sparse(cls) -> bool:

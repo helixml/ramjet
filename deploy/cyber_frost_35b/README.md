@@ -1,5 +1,10 @@
 # Cyber-Frost-35B TP1 replicas on node06
 
+> **Current state (2026-12-29):** both `cyber-frost-35b-a` and
+> `cyber-frost-35b-b` are **stopped, not removed**, and are no longer listed
+> by Ramjet; they remain as the pre-NemoChonk rollback path. Start them only
+> during a rollback.
+
 Two single-GPU SGLang replicas of `Blackfrost-AI/Cyber-Frost-35B-NVFP4`
 (revision `a7a2126a2034453f2ed5df620443c546ef0d7d55`, Qwen4-35B-A3B DWM +
 Zero-Gemini `xhigh` Cyber-Heal derivative) on RTX PRO 6000 Blackwell, GPUs 2-3,
@@ -27,9 +32,9 @@ stock Qwen4-35B-A3B TP1 replicas on GPUs 0-1 are untouched.
   2. Patched `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale`
      shape in `model-00001-of-00011.safetensors` JSON header from `[]` to `[1]`
      (the only schema diff across all 124,267 tensors vs `RadixArk/Qwen4-35B-A3B-NVFP4`).
-- Both replicas sit behind the shared ramjet LB as upstreams `cyber-frost-35b-a`
-  and `cyber-frost-35b-b` under the model name `cyber-frost-35b` (see
-  `deploy/qwen38_glm53_kev/docker-compose.yaml`).
+- Historical: these replicas were upstreams `cyber-frost-35b-a`/`b` under the
+  model name `cyber-frost-35b` before the 2026-12-29 reshape; the current LB
+  topology is in `deploy/qwen38_glm53_kev/README.md`.
 
 Recreate one replica while the peer keeps serving:
 

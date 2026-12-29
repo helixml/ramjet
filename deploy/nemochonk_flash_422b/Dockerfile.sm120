@@ -1,0 +1,40 @@
+# SM120 (RTX PRO 6000 Blackwell) runtime for Mistral5 NemoChonk Nano/Flash.
+# Build context is this directory (needs vllm-sm120.patch beside the Dockerfile):
+#   docker build -f deploy/nemochonk_flash_422b/Dockerfile.sm120 \
+#     -t ramjet/nemochonk-vllm:sm120-961a335-pr22 deploy/nemochonk_flash_422b
+#
+# Base is the vllm/vllm-openai:nightly image resolved on 2026-12-29 to digest
+# sha256:375135fb0a923b3172e5a87f4d403cb5c15c3620a004426ab57b5807a4b6ccb0
+# (torch 2.14.0+cu132, CUDA 13.2, flashinfer 0.7.7, humming 0.1.22, Python 3.14).
+# Docker Hub rejects the bare digest in FROM on this daemon, so the tag is used
+# and the resolved digest is pinned in the deployment labels.
+# The Mistral5 fork installs its precompiled wheel built at commit
+# 5443de9e975463966b139b7d0432f074b3f0cfc2, then restores the base's
+# nvidia-cublas/nvidia-nccl versions so CUDA 13 kernels stay aligned.
+FROM vllm/vllm-openai:nightly
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+ADD vllm-sm120.patch /tmp/vllm-sm120.patch
+
+# The fork pins flashinfer-python 0.7.6.post1 while the base image shipped
+# 0.7.7 cubin/jit-cache wheels. Install version-matched cubin and the sm120f
+# jit-cache provider so SM120 does not JIT-compile CUTLASS kernels on first
+# startup (and does not emit incompatibility warnings).
+RUN mkdir -p /opt/mistral5-vllm \
+ && curl -fsSL https://codeload.github.com/mistral/Mistral5-NemoChonk-Preview/tar.gz/16916ca8d880553d3fa46e40715654c1b6d2f2c3 \
+      | tar xz --strip-components=1 -C /opt/mistral5-vllm \
+ && cd /opt/mistral5-vllm \
+ && patch -p1 -i /tmp/vllm-sm120.patch \
+ && rm -f /tmp/vllm-sm120.patch \
+ && pip install "setuptools>=78.1.1,<81.0.0" "setuptools-rust>=1.9.0,<1.14" \
+ && SETUPTOOLS_SCM_PRETEND_VERSION=0.35.0rc1.dev1031+g5443de9e9 \
+    VLLM_USE_PRECOMPILED=1 \
+    VLLM_PRECOMPILED_WHEEL_COMMIT=5443de9e975463966b139b7d0432f074b3f0cfc2 \
+    pip install -e ".[runai]" --no-build-isolation \
+ && pip install --no-deps --force-reinstall nvidia-cublas==13.8.2.12 nvidia-nccl-cu13==2.32.3 \
+ && flashinfer download-kernels --sm sm120f \
+ && python3 -c "import vllm, torch, flashinfer, mistral_common; print('vllm', vllm.__version__, vllm.__file__); print('torch', torch.__version__, torch.version.cuda); print('flashinfer', flashinfer.__version__); print('mistral_common', mistral_common.__version__)"
+
+WORKDIR /opt/mistral5-vllm

@@ -1,5 +1,10 @@
 # Qwen4-35B-A3B on node06 (2× TP1 SGLang NVFP4 + DFlash2)
 
+> **Current state (2026-12-29):** `qwen4-sg-e0` and `qwen4-sg-e1` are
+> **stopped, not removed**, as the NemoChonk rollout uses GPUs 0-7 on node06.
+> Ramjet no longer lists Qwen4 upstreams. The project below is retained for
+> rollback; start replicas from this Compose file only during a rollback.
+
 Canonical single-file engine stack: [`docker-compose.yaml`](./docker-compose.yaml).
 `qwen4-sg-e2`/`e3` were stopped on 2026-12-04 so GPUs 2-3 could host two
 Zero-Cool-Mini TP1 replicas (`deploy/zero_cool_mini`), later replaced the same
@@ -30,9 +35,9 @@ day by two Cyber-Frost-35B TP1 replicas (`deploy/cyber_frost_35b`); re-adding
 3. **Keep `RJ_TOKENIZER_MODE=off` and `RJ_AFFINITY=prefix`:** Qwen4's `Qwen4Tokenizer` encodes protocol delimiters with `allow_special=True` and user/tool text with `allow_special=False`; byte-level prefix routing preserves `99.8%+` cache locality with zero tokenizer divergence.
 4. **Seed FlashInfer autotune cache across replicas:** Copy the first replica's `/prod/engine-cache-sglang-qwen4-e0` directory to `e1` (and `e2`/`e3` when restored) before first launch to reduce startup time from ~11 min to ~4 min.
 
-## Ramjet Load-Balancer Integration (2× TP1 Qwen4 + 2× TP1 Cyber-Frost-35B + 2× TP2 GLM-5.3-Flash)
+## Historical Ramjet Load-Balancer Integration (pre-2026-12-29 rollback reference)
 
-When co-locating the reduced 2× TP1 Qwen4 (`GPUs 0–1`), 2× TP1 Cyber-Frost-35B (`GPUs 2–3`), and 2× TP2 GLM-5.3-Flash (`GPUs 4–7`, `glm53sm120-b/c`) behind the shared `ds4-loadbalancer`, use [`../qwen38_glm53_kev/docker-compose.yaml`](../qwen38_glm53_kev/docker-compose.yaml) (partial routing excerpt below):
+The excerpt below is the retired 6-upstream topology, kept only as a rollback reference; the active LB is documented in [`../qwen38_glm53_kev/README.md`](../qwen38_glm53_kev/README.md).
 
 ```yaml
 RJ_UPSTREAM: http://glm53sm120-b:8000,http://glm53sm120-c:8000,http://qwen4-sg-e0:8000,http://qwen4-sg-e1:8000,http://cyber-frost-35b-a:8000,http://cyber-frost-35b-b:8000

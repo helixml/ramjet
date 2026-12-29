@@ -39,19 +39,19 @@ services:
               capabilities: [utility]
     networks:
       - glm-engine
-      - qwen4-engine
-      - cyber-frost-engine
+      - nemochonk-flash-engine
+      - nemochonk-nano-engine
       - kev-engine
     environment:
-      # Two stock GLM-5.3-Flash TP2 replicas on GPUs 4-7 (b/c), two Qwen4-35B-A3B
-      # TP1 replicas on GPUs 0-1 (e0/e1), and two Cyber-Frost-35B TP1 replicas on
-      # GPUs 2-3 (a/b) since 2026-12-04 (replacing zero-cool-mini-a/b, which
-      # remain stopped for rollback). qwen4-sg-e2/e3 and glm53sm120-d/e likewise
-      # remain stopped (not removed) for quick rollback; glm-5.3-flash-uncensored
-      # stays aliased to glm-5.3-flash.
-      RJ_UPSTREAM: http://glm53sm120-b:8000,http://glm53sm120-c:8000,http://qwen4-sg-e0:8000,http://qwen4-sg-e1:8000,http://cyber-frost-35b-a:8000,http://cyber-frost-35b-b:8000
-      RJ_UPSTREAM_MODELS: glm-5.3-flash,glm-5.3-flash,qwen4-35b-a3b,qwen4-35b-a3b,cyber-frost-35b,cyber-frost-35b
-      RJ_UPSTREAM_APIS: openai,openai,openai,openai,openai,openai
+      # 2026-12-29 NemoChonk reshaping: one stock GLM-5.3-Flash TP2 pair on
+      # GPUs 4-5 (glm53sm120-b), Mistral NemoChonk-Flash-422B-A24B-Preview TP4
+      # on GPUs 0-3, and two NemoChonk-Nano-95B-A7B TP1 replicas on GPUs 6 and
+      # 7 (preview + uncensored). glm53sm120-c/d/e, qwen4-sg-e0/e1 and
+      # cyber-frost-35b-a/b remain stopped (not removed) for rollback;
+      # glm-5.3-flash-uncensored stays aliased to glm-5.3-flash.
+      RJ_UPSTREAM: http://glm53sm120-b:8000,http://nemochonk-flash-422b:8000,http://nemochonk-nano-95b-preview:8000,http://nemochonk-nano-95b-uncensored:8000
+      RJ_UPSTREAM_MODELS: glm-5.3-flash,nemochonk-flash-422b-preview,nemochonk-nano-95b-preview,nemochonk-nano-95b-uncensored
+      RJ_UPSTREAM_APIS: openai,openai,openai,openai
       RJ_MODEL_ALIASES: glm-5.3-flash-uncensored=glm-5.3-flash
       RJ_UPSTREAM_TOKEN: ${VLLM_API_KEY:?set VLLM_API_KEY in protected mode-0600 .env}
       RJ_UI_AUTH_TOKEN: ${RJ_UI_AUTH_TOKEN:?set RJ_UI_AUTH_TOKEN in protected mode-0600 .env}
@@ -83,7 +83,7 @@ services:
       # - two-tier L1 GPU + L3 NVMe fill horizon (GLM has 150G L3 HiCache per replica).
       # - adaptive GMSR/DLB latency-gradient + error-folded soft cost + 60s warmup ramp.
       RJ_ROUTE_POLICY: ${RJ_ROUTE_POLICY:-sticky_until_saturated}
-      RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS: "${RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS:-12000,12000,16000,16000,16000,16000}"
+      RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS: "${RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS:-12000,24000,16000,16000}"
       RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS: "${RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS:-1000}"
       RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD: "${RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD:-0.35}"
       RJ_ROUTE_SATURATION_BOTTLENECK: ${RJ_ROUTE_SATURATION_BOTTLENECK:-prefill}
@@ -94,28 +94,25 @@ services:
       RJ_ROUTE_LATENCY_GRADIENT_WEIGHT: "${RJ_ROUTE_LATENCY_GRADIENT_WEIGHT:-1.0}"
       RJ_ROUTE_AFFINITY_HORIZON_MODE: ${RJ_ROUTE_AFFINITY_HORIZON_MODE:-enforce}
       RJ_ROUTE_AFFINITY_HORIZON_SOURCE: ${RJ_ROUTE_AFFINITY_HORIZON_SOURCE:-fill}
-      RJ_ROUTE_KV_CAPACITY_TOKENS: "${RJ_ROUTE_KV_CAPACITY_TOKENS:-500000,500000,772480,772480,779328,779328}"
-      RJ_ROUTE_KV_L3_CAPACITY_TOKENS: "${RJ_ROUTE_KV_L3_CAPACITY_TOKENS:-4000000,4000000,-,-,-,-}"
+      RJ_ROUTE_KV_CAPACITY_TOKENS: "${RJ_ROUTE_KV_CAPACITY_TOKENS:-500000,2869893,5230543,5230543}"
+      RJ_ROUTE_KV_L3_CAPACITY_TOKENS: "${RJ_ROUTE_KV_L3_CAPACITY_TOKENS:-4000000,-,-,-}"
       RJ_ROUTE_L3_AFFINITY_WEIGHT: "${RJ_ROUTE_L3_AFFINITY_WEIGHT:-0.5}"
       # Long-prompt lane, off by default. With a positive byte threshold
-      # (600000 is ~150k tokens) long requests route only to glm53sm120-c.
-      # Measured 2026-09-26: two concurrent ~290k-token conversations do not
-      # fit c's 500k-token KV pool together, so the lane made both re-read
-      # half their prompt every turn (23-30s instead of ~4s) and evicted every
-      # other session on c. The per-path snapshot cap already stops one long
-      # prompt from evicting other sessions, so ordinary routing wins.
+      # (600000 is ~150k tokens) long requests route only to the Flash-422B
+      # TP4 member, whose 1M context and 2.87M-token KV pool fit the largest
+      # prompt. Kept off until a long-prompt A/B shows the dedicated lane wins.
       RJ_ROUTE_LONG_PROMPT_BYTES: "${RJ_ROUTE_LONG_PROMPT_BYTES:-0}"
-      RJ_ROUTE_LONG_PROMPT_UPSTREAMS: "${RJ_ROUTE_LONG_PROMPT_UPSTREAMS:--,lane,-,-,-,-}"
+      RJ_ROUTE_LONG_PROMPT_UPSTREAMS: "${RJ_ROUTE_LONG_PROMPT_UPSTREAMS:--,lane,-,-}"
       # Long-conversation placement (2026-10-26; lowered to 48k on 2026-12-07).
-      # GLM replicas hold 500k GPU KV tokens each (+ L2/L3 HiCache); Qwen4 TP1
-      # replicas hold 772,480 BF16 KV tokens each; Cyber-Frost-35B TP1 replicas
-      # hold 779,328 BF16 KV tokens each (measured from boot logs on 2026-12-04).
+      # GLM holds 500k GPU KV tokens (+ L2/L3 HiCache); Flash TP4 holds 2,869,893
+      # tokens; each Nano TP1 holds 5,230,543 tokens (measured from boot logs on
+      # 2026-12-29).
       # Lowering the threshold from 100k to 48k stops 50-99k conversations from
       # landing on a replica already holding a ~400k+ resident while keeping
       # max tracked residents per GLM replica at 500k/48k (~10.4) < MAX_RESIDENTS=16.
       # Rollback: RJ_ROUTE_LONG_SESSION_TOKENS=100000 (or 0 to disable).
       RJ_ROUTE_LONG_SESSION_TOKENS: "${RJ_ROUTE_LONG_SESSION_TOKENS:-48000}"
-      RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS: "${RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS:-500000,500000,772480,772480,779328,779328}"
+      RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS: "${RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS:-500000,2869893,5230543,5230543}"
       RJ_ROUTE_JOURNAL: "true"
       RJ_TOKENIZER_MODE: "off"
       RJ_EXACT_ROUTE_MODE: "off"
@@ -132,18 +129,18 @@ services:
       RJ_MACHINEVIEW_HOST_ROOT: /host
       RJ_MACHINEVIEW_DISKS: /,/prod
       RJ_MACHINEVIEW_STATE_PATH: /machineview/state.json
-      RJ_MACHINEVIEW_UPSTREAM_GPUS: "4,5;6,7;0;1;2;3"
+      RJ_MACHINEVIEW_UPSTREAM_GPUS: "4,5;0,1,2,3;6;7"
 
 networks:
   glm-engine:
     external: true
     name: glm53_flash_sm120_default
-  qwen4-engine:
+  nemochonk-flash-engine:
     external: true
-    name: qwen4_35b_a3b_default
-  cyber-frost-engine:
+    name: nemochonk_flash_422b_default
+  nemochonk-nano-engine:
     external: true
-    name: cyber_frost_35b_default
+    name: nemochonk_nano_95b_default
   kev-engine:
     external: true
     name: ramjet_kev_systemone

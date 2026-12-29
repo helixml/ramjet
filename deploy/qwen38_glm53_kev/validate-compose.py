@@ -87,16 +87,15 @@ def validate(document: dict) -> None:
         fail("Ramjet image must be an immutable tag@sha256 reference")
     environment = lb.get("environment", {})
     expected = {
-        "RJ_UPSTREAM": "http://glm53sm120-b:8000,http://glm53sm120-c:8000,"
-        "http://qwen4-sg-e0:8000,http://qwen4-sg-e1:8000,"
-        "http://cyber-frost-35b-a:8000,http://cyber-frost-35b-b:8000",
-        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,glm-5.3-flash,"
-        "qwen4-35b-a3b,qwen4-35b-a3b,cyber-frost-35b,cyber-frost-35b",
-        "RJ_UPSTREAM_APIS": "openai,openai,openai,openai,openai,openai",
+        "RJ_UPSTREAM": "http://glm53sm120-b:8000,http://nemochonk-flash-422b:8000,"
+        "http://nemochonk-nano-95b-preview:8000,http://nemochonk-nano-95b-uncensored:8000",
+        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,nemochonk-flash-422b-preview,"
+        "nemochonk-nano-95b-preview,nemochonk-nano-95b-uncensored",
+        "RJ_UPSTREAM_APIS": "openai,openai,openai,openai",
         "RJ_MODEL_ALIASES": "glm-5.3-flash-uncensored=glm-5.3-flash",
         "RJ_ROUTE_AFFINITY_BASIS": "relative",
         "RJ_ROUTE_POLICY": "sticky_until_saturated",
-        "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS": "12000,12000,16000,16000,16000,16000",
+        "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS": "12000,24000,16000,16000",
         "RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS": "1000",
         "RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD": "0.35",
         "RJ_ROUTE_SATURATION_BOTTLENECK": "prefill",
@@ -105,12 +104,12 @@ def validate(document: dict) -> None:
         "RJ_ROUTE_ADAPTIVE_COST_MODE": "enforce",
         "RJ_ROUTE_AFFINITY_HORIZON_MODE": "enforce",
         "RJ_ROUTE_AFFINITY_HORIZON_SOURCE": "fill",
-        "RJ_ROUTE_KV_CAPACITY_TOKENS": "500000,500000,772480,772480,779328,779328",
-        "RJ_ROUTE_KV_L3_CAPACITY_TOKENS": "4000000,4000000,-,-,-,-",
+        "RJ_ROUTE_KV_CAPACITY_TOKENS": "500000,2869893,5230543,5230543",
+        "RJ_ROUTE_KV_L3_CAPACITY_TOKENS": "4000000,-,-,-",
         "RJ_ROUTE_L3_AFFINITY_WEIGHT": "0.5",
         "RJ_UPSTREAM_WARMUP_RAMP_SECONDS": "60",
         "RJ_UPSTREAM_RANK_PROBE": "all",
-        "RJ_MACHINEVIEW_UPSTREAM_GPUS": "4,5;6,7;0;1;2;3",
+        "RJ_MACHINEVIEW_UPSTREAM_GPUS": "4,5;0,1,2,3;6;7",
     }
     for key, value in expected.items():
         if environment.get(key) != value:
@@ -163,23 +162,23 @@ def validate(document: dict) -> None:
         fail("Ramjet GPU access must be exactly the nvidia utility capability")
     if set(lb.get("networks", {})) != {
         "glm-engine",
-        "qwen4-engine",
-        "cyber-frost-engine",
+        "nemochonk-flash-engine",
+        "nemochonk-nano-engine",
         "kev-engine",
     }:
         fail("Ramjet external network set drift")
-    cyber_frost_network = document.get("networks", {}).get("cyber-frost-engine", {})
+    flash_network = document.get("networks", {}).get("nemochonk-flash-engine", {})
     if (
-        cyber_frost_network.get("external") is not True
-        or cyber_frost_network.get("name") != "cyber_frost_35b_default"
+        flash_network.get("external") is not True
+        or flash_network.get("name") != "nemochonk_flash_422b_default"
     ):
-        fail("Cyber-Frost network must be the fixed external cyber_frost_35b_default network")
-    qwen4_network = document.get("networks", {}).get("qwen4-engine", {})
+        fail("NemoChonk Flash network must be the fixed external nemochonk_flash_422b_default network")
+    nano_network = document.get("networks", {}).get("nemochonk-nano-engine", {})
     if (
-        qwen4_network.get("external") is not True
-        or qwen4_network.get("name") != "qwen4_35b_a3b_default"
+        nano_network.get("external") is not True
+        or nano_network.get("name") != "nemochonk_nano_95b_default"
     ):
-        fail("Qwen4 network must be the fixed external qwen4_35b_a3b_default network")
+        fail("NemoChonk Nano network must be the fixed external nemochonk_nano_95b_default network")
     kev_network = document.get("networks", {}).get("kev-engine", {})
     if (
         kev_network.get("external") is not True

@@ -53,9 +53,10 @@ DEPLOYMENTS = {
     "qwen4_35b_a3b": "sglang",
     "cyber_frost_35b": "sglang",
     "zero_cool_mini": "sglang",
+    "nemochonk_flash_422b": "vllm",
+    "nemochonk_nano_95b": "vllm",
     # qwen38_glm53_kev owns only Ramjet since Kev-small was removed on
-    # 2026-10-07; its GLM, Qwen4, and Cyber-Frost engines are registered under
-    # glm53_flash_sm120, qwen4_35b_a3b, and cyber_frost_35b.
+    # 2026-10-07; its engine stacks are registered separately above.
 }
 
 EXPECTED_MARKER = {
