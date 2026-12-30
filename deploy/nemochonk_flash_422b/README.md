@@ -1,15 +1,18 @@
-# NemoChonk-Flash-422B-A24B-Preview TP4 on node06
+# NemoChonk-Flash-422B-A24B-Derisked TP4 on node06
 
-Independent Compose project for the 4-GPU `mistralai/NemoChonk-Flash-422B-A24B-Preview`
-replica on RTX PRO 6000 Blackwell (SM120) GPUs 0-3 (NUMA node 0), serving on
-`127.0.0.1:8071` as `nemochonk-flash-422b-preview`.
+Independent Compose project for the 4-GPU
+`Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked` replica on RTX PRO
+6000 Blackwell (SM120) GPUs 0-3 (NUMA node 0), serving on `127.0.0.1:8071` as
+`nemochonk-flash-422b-derisked`. The previous
+`mistralai/NemoChonk-Flash-422B-A24B-Preview` checkpoint and its HW-FLASH-01
+results are retained for comparison and rollback.
 
 ## node06 topology (2026-12-29)
 
 | Project | Service | GPUs | Port | Served model ID |
 |---|---|---|---|---|
 | `glm53_flash_sm120` | `glm53sm120-b` | 4-5 | 8062 | `glm-5.3-flash` (alias `glm-5.3-flash-uncensored`) |
-| `nemochonk_flash_422b` | `nemochonk-flash-422b` | 0-3 | 8071 | `nemochonk-flash-422b-preview` |
+| `nemochonk_flash_422b` | `nemochonk-flash-422b` | 0-3 | 8071 | `nemochonk-flash-422b-derisked` |
 | `nemochonk_nano_95b` | `nemochonk-nano-95b-preview` | 6 | 8072 | `nemochonk-nano-95b-preview` |
 | `nemochonk_nano_95b` | `nemochonk-nano-95b-uncensored` | 7 | 8073 | `nemochonk-nano-95b-uncensored` |
 
@@ -19,11 +22,18 @@ replica on RTX PRO 6000 Blackwell (SM120) GPUs 0-3 (NUMA node 0), serving on
 
 ## Checkpoint and runtime
 
-- Model: `mistralai/NemoChonk-Flash-422B-A24B-Preview`, revision
-  `5941d164b2d55751022d52304750b9878eafac29`, mounted read-only at
-  `/prod/models/mistralai/NemoChonk-Flash-422B-A24B-Preview-5941d164:ro`.
-  The checkpoint is 258,266,030,870 bytes across 13 consolidated shards,
-  `params.json`, `tekken.json`, and the index.
+- Model: `Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked`, revision
+  `8ab2dd9468352d043f3291d3dead4c53643c9bbc`, mounted read-only at
+  `/prod/models/Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked-8ab2dd94:ro`.
+  The served checkpoint is 258,306,140,800 bytes across 13 consolidated shards,
+  `params.json`, `tekken.json`, and the index. The repository also publishes an
+  unserved `DWM_RECIPE/` direction bank (~7.98 GB), which is not required by
+  vLLM and is intentionally not downloaded.
+- Comparison baseline / rollback: the previous Preview checkpoint
+  (`mistralai/NemoChonk-Flash-422B-A24B-Preview`, revision
+  `5941d164b2d55751022d52304750b9878eafac29`, 258,266,030,870 bytes) remains
+  read-only at
+  `/prod/models/mistralai/NemoChonk-Flash-422B-A24B-Preview-5941d164`.
 - Engine: locally built `ramjet/nemochonk-vllm:sm120-961a335-pr22-fi`, pinned by
   local image ID
   `sha256:3f48d3d2509eef2fe2161c527f12770eb77270846172f862501e46c2746928c7`
@@ -92,14 +102,15 @@ validators together.
 - Default KV layout is the model's `fp8_ds_mla` (README documented); no
   override is set.
 - Container cache/torchinductor/triton state is dedicated at
-  `/prod/engine-cache-vllm-nemochonk-flash-422b`.
+  `/prod/engine-cache-vllm-nemochonk-flash-422b-derisked`; the previous
+  preview cache directory remains separate for rollback.
 - Uses `ipc: host`, `restart: unless-stopped`, `stop_grace_period: 120s`,
   NUMA-local cpuset `0-11,24-35`, and only GPUs 0-3. No Docker socket.
 
 Create the cache directory once and start only this engine:
 
 ```bash
-ssh node06 'install -d -m 0755 /prod/engine-cache-vllm-nemochonk-flash-422b'
+ssh node06 'install -d -m 0755 /prod/engine-cache-vllm-nemochonk-flash-422b-derisked'
 cd /home/luke/inference/nemochonk_flash_422b
 flock --nonblock /run/lock/ramjet-node06-deployment.lock \
   docker compose -f docker-compose.yaml up -d --no-deps nemochonk-flash-422b
@@ -122,6 +133,14 @@ read-only checkpoint mount, GPU/port/cpuset reservation, cache mount, parser
 flags, MTP config, TP4, 1M context, and no-Docker-socket rule.
 
 ## Rollback
+
+To return to the previous Flash-422B Preview checkpoint, restore the prior
+`deploy/nemochonk_flash_422b` Compose file/validator and the LB's
+`RJ_UPSTREAM_MODELS` (`nemochonk-flash-422b-preview`), then recreate the Flash
+container and LB from those files; the Preview weights remain on disk. The
+Derisked checkpoint is lexically close to Preview (identical tokenizer and
+`params.json`) but is a distinct model ID so its evaluation is not mixed with
+HW-FLASH-01.
 
 The previous engine images and stopped containers remain on node06. To return
 to the 2026-12-04 four-upstream layout: stop this project's container

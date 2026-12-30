@@ -89,7 +89,7 @@ def validate(document: dict) -> None:
     expected = {
         "RJ_UPSTREAM": "http://glm53sm120-b:8000,http://nemochonk-flash-422b:8000,"
         "http://nemochonk-nano-95b-preview:8000,http://nemochonk-nano-95b-uncensored:8000",
-        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,nemochonk-flash-422b-preview,"
+        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,nemochonk-flash-422b-derisked,"
         "nemochonk-nano-95b-preview,nemochonk-nano-95b-uncensored",
         "RJ_UPSTREAM_APIS": "openai,openai,openai,openai",
         "RJ_MODEL_ALIASES": "glm-5.3-flash-uncensored=glm-5.3-flash",

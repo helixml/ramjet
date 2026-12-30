@@ -7,7 +7,7 @@ fronts **four** engines, one per row:
 | Order | Upstream | Project / service | GPUs | Loopback API | Served model ID |
 |---|---|---|---|---|---|
 | 0 | `glm53sm120-b` | `glm53_flash_sm120` | 4-5 | `:8062` | `glm-5.3-flash` (alias `glm-5.3-flash-uncensored`) |
-| 1 | `nemochonk-flash-422b` | `nemochonk_flash_422b` | 0-3 | `:8071` | `nemochonk-flash-422b-preview` |
+| 1 | `nemochonk-flash-422b` | `nemochonk_flash_422b` | 0-3 | `:8071` | `nemochonk-flash-422b-derisked` |
 | 2 | `nemochonk-nano-95b-preview` | `nemochonk_nano_95b` | 6 | `:8072` | `nemochonk-nano-95b-preview` |
 | 3 | `nemochonk-nano-95b-uncensored` | `nemochonk_nano_95b` | 7 | `:8073` | `nemochonk-nano-95b-uncensored` |
 
@@ -101,5 +101,10 @@ Kev-small was removed on 2026-10-07. From 2026-12-04 until 2026-12-29 this LB
 fronted six SGLang upstreams (2× GLM-5.3 TP2, 2× Qwen4-35B-A3B TP1, 2×
 Cyber-Frost-35B TP1). The 2026-12-29 reshape keeps one GLM TP2 pair on GPUs 4-5
 and puts NemoChonk Flash-422B TP4 on GPUs 0-3 plus both NemoChonk Nano-95B TP1
-variants on GPUs 6 and 7. The old six-upstream render is backed up on node06 as
+variants on GPUs 6 and 7. On 2026-12-29 the Flash TP4 slot was swapped from
+`mistralai/NemoChonk-Flash-422B-A24B-Preview` (`nemochonk-flash-422b-preview`,
+measured in HW-FLASH-01) to
+`Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked`
+(`nemochonk-flash-422b-derisked`); the preview checkpoint remains on disk for
+rollback and comparison. The old six-upstream render is backed up on node06 as
 `docker-compose.pre-nemochonk-20261229.yaml`.

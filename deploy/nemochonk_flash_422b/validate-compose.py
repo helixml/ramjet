@@ -17,10 +17,10 @@ EXPECTED_IMAGE = (
     "3f48d3d2509eef2fe2161c527f12770eb77270846172f862501e46c2746928c7"
 )
 SHA256_IMAGE_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-EXPECTED_MODEL_REPO = "mistralai/NemoChonk-Flash-422B-A24B-Preview"
-EXPECTED_MODEL_REV = "5941d164b2d55751022d52304750b9878eafac29"
+EXPECTED_MODEL_REPO = "Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked"
+EXPECTED_MODEL_REV = "8ab2dd9468352d043f3291d3dead4c53643c9bbc"
 EXPECTED_MODEL_DIR = (
-    "/prod/models/mistralai/NemoChonk-Flash-422B-A24B-Preview-5941d164"
+    "/prod/models/Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked-8ab2dd94"
 )
 EXPECTED_RUNTIME_REPO = "mistral/Mistral5-NemoChonk-Preview"
 EXPECTED_RUNTIME_REV = "961a33537c7d7a41c9e11303f4cc7f331a185ec7"
@@ -32,7 +32,7 @@ EXPECTED_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
 SERVICE = "nemochonk-flash-422b"
 EXPECTED_PORT = "8071"
 EXPECTED_DEVICES = ["0", "1", "2", "3"]
-EXPECTED_CACHE = "/prod/engine-cache-vllm-nemochonk-flash-422b"
+EXPECTED_CACHE = "/prod/engine-cache-vllm-nemochonk-flash-422b-derisked"
 
 
 def fail(message: str) -> None:
@@ -141,7 +141,7 @@ def validate(config: dict) -> None:
         model_vol.get("read_only") is not True
         or model_vol.get("source") != EXPECTED_MODEL_DIR
     ):
-        fail(f"{SERVICE} model mount must be the read-only pinned Flash-422B checkpoint")
+        fail(f"{SERVICE} model mount must be the read-only pinned Flash-422B Derisked checkpoint")
     cache_vol = volumes.get("/root/.cache", {})
     if (
         cache_vol.get("read_only") is True
@@ -155,7 +155,7 @@ def validate(config: dict) -> None:
     if not command or command[0] != "/models/model":
         fail(f"{SERVICE} command must start with the /models/model checkpoint path")
     expected_options = {
-        "--served-model-name": "nemochonk-flash-422b-preview",
+        "--served-model-name": "nemochonk-flash-422b-derisked",
         "--host": "0.0.0.0",
         "--port": "8000",
         "--tensor-parallel-size": "4",
