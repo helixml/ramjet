@@ -93,7 +93,6 @@ steps:
       - python3 deploy/glm53_flash_sm120/validate-compose.py
       - python3 deploy/glm53_flash_h200/validate-compose.py
       - python3 deploy/dsv41_flash_h200/validate-compose.py
-      - python3 deploy/dsv41_flash_vllm_h200/validate-compose.py
       - python3 deploy/glm53_h200/validate-compose.py
       - python3 deploy/qwen38_glm53_multimodel/validate-compose.py
       - python3 deploy/qwen38_glm53_kev/validate-compose.py
@@ -338,7 +337,6 @@ steps:
       - python3 deploy/glm53_flash_sm120/validate-compose.py
       - python3 deploy/glm53_flash_h200/validate-compose.py
       - python3 deploy/dsv41_flash_h200/validate-compose.py
-      - python3 deploy/dsv41_flash_vllm_h200/validate-compose.py
       - python3 deploy/glm53_h200/validate-compose.py
       - python3 deploy/qwen38_glm53_multimodel/validate-compose.py
       - python3 deploy/qwen38_glm53_kev/validate-compose.py

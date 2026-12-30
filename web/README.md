@@ -52,9 +52,10 @@ at seconds of resolution and is bounded by `RJ_MACHINEVIEW_RETENTION_SECONDS`
 (a day by default, a week at most). The token history answers "when does this
 box get used" from the same `ramjet_*` counters at one bucket an hour, so a
 month of it costs 720 small records per series. The Overview keeps the
-aggregate heatmaps and also splits prompt, cached-prompt, generated-token, and
-successful-request volume by each statically configured model. Aggregate and
-per-model histories are persisted.
+aggregate heatmaps and splits prompt, cached-prompt, generated-token, and
+successful-request volume by model in a top-5 paginated breakdown so long
+model histories do not stretch the GPU utilization panel beside it. Aggregate
+and per-model histories are persisted.
 
 ## Development
 
@@ -97,7 +98,7 @@ VPN opens http://100.71.239.115:8007/ui/ directly.
 | `RJ_MACHINEVIEW_DISKS` | `/` | comma-separated host mount points reported as storage; empty reports none |
 | `RJ_MACHINEVIEW_STATE_PATH` | unset | JSON snapshot path; restores both the ring and the token history across LB restarts |
 | `RJ_MACHINEVIEW_UI_DIR` | `/ui` if present | static bundle directory |
-| `RJ_MACHINEVIEW_UPSTREAM_GPUS` | unset | dense semicolon-separated GPU sets matching `RJ_UPSTREAM`, for example `0,1,2,3;4,5`; the UI derives each engine's TP size from its set |
+| `RJ_MACHINEVIEW_UPSTREAM_GPUS` | unset | dense semicolon-separated GPU sets matching `RJ_UPSTREAM`, for example `0,1,2,3;4,5`; the Topology tab derives each engine's TP size and per-engine GPU utilization trend/averages from its set |
 | `RJ_UI_AUTH_TOKEN` | unset | Dedicated 32–256-byte dashboard/control token. Protects machine-view and adaptive APIs with a signed 30-day HttpOnly session cookie. |
 
 Engine scraping needs no configuration — it reuses the configured
