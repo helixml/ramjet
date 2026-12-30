@@ -1,0 +1,27 @@
+# SM120 (RTX PRO 6000 Blackwell) optimized runtime for Mistral5 NemoChonk Nano.
+# Builds cleanly on top of the existing local base image
+# ramjet/nemochonk-vllm:sm120-961a335-pr22-fi (sha256:3f48d3d2...), preserving
+# its precompiled vLLM wheel (5443de9e) and aligned CUDA 13 libraries
+# (nvidia-cublas==13.8.2.12, nvidia-nccl-cu13==2.32.3):
+#
+#   docker build -f deploy/nemochonk_nano_95b/Dockerfile.sm120 \
+#     -t ramjet/nemochonk-vllm:sm120-07d5c5cc deploy/nemochonk_nano_95b
+#
+# Pure-Python/Triton overlay from shisa-ai/Mistral5-NemoChonk-Preview commit
+# 07d5c5cc1216c6513425024a1da11646819e3a2d (Apache-2.0 / MIT; 45 commits ahead
+# of upstream 16916ca8d880553d3fa46e40715654c1b6d2f2c3, zero C++/CUDA diffs) +
+# humming-kernels==0.1.21.post1 (--no-deps to keep cuBLAS/NCCL pinned).
+# Includes: Humming MXFP8/NVFP4/MXFP4 linears, SM120 Humming W4A8 MoE, fused
+# Triton GDP Householder decode, fused SM120 paged MQA+top-k prefill indexer
+# (b12x_dsa_indexer), NVFP4 MTP draft lm_head + alpha128k draft vocab + dynamic
+# depth, SM120 CuTe-DSL BF16 router/decay/skinny GEMMs, sparse-MQA draft
+# metadata/warmup fixes, and Mistral plain-text grammar crash fix (PR #37).
+FROM ramjet/nemochonk-vllm:sm120-961a335-pr22-fi
+
+ARG SHISA_COMMIT=07d5c5cc1216c6513425024a1da11646819e3a2d
+
+RUN curl -fsSL https://codeload.github.com/shisa-ai/Mistral5-NemoChonk-Preview/tar.gz/${SHISA_COMMIT} \
+      | tar xz --strip-components=1 -C /opt/mistral5-vllm \
+ && pip install --no-cache-dir --no-deps "humming-kernels==0.1.21.post1" \
+ && test -f /opt/mistral5-vllm/mistral5-mtp-draft-vocab-alpha128k.txt \
+ && python3 -c "import vllm, humming, flashinfer, vllm.models.mistral.mistral_large5.nvidia.gdp_decode_triton, vllm.third_party.b12x_dsa_indexer.fp8_prefill_fused; from importlib.metadata import version; print('OK', vllm.__version__, 'humming='+humming.__version__, 'cublas='+version('nvidia-cublas'), 'nccl='+version('nvidia-nccl-cu13'))"

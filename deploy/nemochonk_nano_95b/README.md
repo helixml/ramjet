@@ -10,10 +10,8 @@ replicas on RTX PRO 6000 Blackwell (SM120) GPUs 6 and 7 (NUMA node 1):
 
 The other node06 GPUs are: `nemochonk-flash-422b` TP4 on GPUs 0-3
 (`deploy/nemochonk_flash_422b`) and one `glm53sm120-b` TP2 pair on GPUs 4-5.
-`glm53sm120-c`, `qwen4-sg-e0`/`e1`, and `cyber-frost-35b-a`/`b` are stopped
-(not removed) for rollback. On 2026-12-30 `nemochonk-nano-95b-uncensored` was
-dropped from the active stack and GPU 7 was reassigned to a second
-`nemochonk-nano-95b-preview` TP1 replica.
+`glm53sm120-c`, `qwen4-sg-e0`/`e1`, `cyber-frost-35b-a`/`b`, and
+`nemochonk-nano-95b-uncensored` are stopped (not removed) for rollback.
 
 ## Checkpoint
 
@@ -22,60 +20,46 @@ read-only under `/prod/models`:
 
 - `/prod/models/mistralai/NemoChonk-Nano-95B-A7B-Preview-001e8a39`
 
-## Runtime and serving contract
+## Runtime and serving contract (2026-12-30 SM120 optimization)
 
-Both services use the same locally built SM120 vLLM image, pinned by immutable
-local image ID:
+Both services run the locally built SM120-tuned vLLM image
+(`ramjet/nemochonk-vllm:sm120-07d5c5cc`), pinned by immutable local image ID:
 
-`sha256:3f48d3d2509eef2fe2161c527f12770eb77270846172f862501e46c2746928c7`
+`sha256:92768bf60113b97f73eafba1ae995be7bf6a43e6e7d8a25f5d822051571ff109`
 
-Build recipe and combined SM12x patch live in
-`deploy/nemochonk_flash_422b/{Dockerfile.sm120,vllm-sm120.patch}`. Summary:
-`vllm/vllm-openai:nightly` digest
-`sha256:375135fb0a923b3172e5a87f4d403cb5c15c3620a004426ab57b5807a4b6ccb0`
-plus Mistral5-NemoChonk-Preview PR #7 (`961a335`) + PR #22, precompiled wheel
-commit `5443de9e975463966b139b7d0432f074b3f0cfc2`, vLLM
-`0.35.0rc1.dev1031+g5443de9e9`, `mistral_common 2.0.0rc1`, and version-matched
-`flashinfer-cubin` / `flashinfer-jit-cache-sm120f` `0.7.6.post1` installed via
-`flashinfer download-kernels --sm sm120f`.
+Build recipe lives in `deploy/nemochonk_nano_95b/Dockerfile.sm120`. It layers
+the pure-Python/Triton SM120 optimization stack from
+`shisa-ai/Mistral5-NemoChonk-Preview@07d5c5cc1216c6513425024a1da11646819e3a2d`
+plus `humming-kernels==0.1.21.post1` (`--no-deps`, keeping `nvidia-cublas==13.8.2.12`
+and `nvidia-nccl-cu13==2.32.3` intact) on top of the previous local image
+(`sha256:3f48d3d2...`, precompiled wheel `5443de9e975463966b139b7d0432f074b3f0cfc2`).
 
-Each service runs:
+Key optimizations qualified on isolated GPU 7 on 2026-12-30 (`EXPERIMENTS.md`):
 
-- `vllm serve /models/model --tokenizer-mode mistral --config-format mistral
-  --load-format mistral`
-- TP1, `--max-model-len=1048576`, `--max-num-batched-tokens=2048`,
-  `--max-num-seqs=32`, `--enable-prefix-caching`, `--enable-chunked-prefill`,
-  `--enable-prompt-tokens-details` (required for response usage/cache-hit
-  accounting);
-  `--gpu-memory-utilization` is deliberately unset because vLLM's extensible
-  KV cache defaults to 1.0 and sizes itself from measured post-warmup memory.
-  Even at 1.0, the default 8192-token / 256-sequence warmup peaked at ~16 GiB
-  activations and ~9 GiB CUDA graphs on a 95 GiB GPU, leaving 0 KV blocks
-  after the extensible cache's full peak-plus-margin reserve; the batch/seq
-  caps shrink both so the cache can hold the 1M-token KV requirement.
-- MTP speculative decoding `{"method": "mtp", "num_speculative_tokens": 3}`
-- `--reasoning-parser mistral --tool-call-parser mistral
-  --enable-auto-tool-choice`
+- **Humming MXFP8/NVFP4/MXFP4 linears** (`--linear-backend=humming`) and **SM120 Humming W4A8 MXFP4 MoE** (`HummingIndexedExperts [w=float4e2m1, a=float8e4m3]`).
+- **Fused Triton GDP Householder decode** (32/40 layers) and **fused SM120 paged MQA+top-k prefill indexer** (`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=1536`).
+- **Online NVFP4/MXFP4 targets** (`--quantization-config` targeting `lm_head`, dense MLP `w1/w2`, `shared_experts.w2` in `nvfp4_weight_only`, and GDN `wqkv_gate` in `mxfp4`; omit `--quantization-config` for 100% original checkpoint precision at ~215 tok/s c1).
+- **MTP speculative decoding**: `num_speculative_tokens=3` with NVFP4 draft `lm_head`, `mistral5-mtp-draft-vocab-alpha128k.txt` (131K draft vocab), and dynamic depth `[[1,4,3],[5,64,2]]`.
+- **Compact CUDA graph capture grids** (`decode=[1,2,4,8,16,32,64]`, `prefill=[1,2,4,8,16,32,64,128,256,512]`) + `--max-num-batched-tokens=8192`, `--max-num-seqs=64`, `--max-model-len=1048576` (**5,186,681 KV tokens**, 4.95× 1M concurrency, 56.6 GiB model VRAM).
+- **Mistral plain-text grammar crash fix** (PR `#37`, eliminating the HTTP 500 `grammar rejected tokens` error) and sparse-MQA draft metadata/warmup fixes (PR `#38`/`#39`).
 - Dedicated writable caches:
-  `/prod/engine-cache-vllm-nemochonk-nano-preview` and
-  `/prod/engine-cache-vllm-nemochonk-nano-preview-b`.
-- `ipc: host`, `restart: unless-stopped`, `stop_grace_period: 120s`,
-  NUMA-local cpuset `12-23,36-47`, and only GPU 6 or GPU 7. No Docker socket.
+  `/prod/engine-cache-vllm-nemochonk-nano-preview-v2` and
+  `/prod/engine-cache-vllm-nemochonk-nano-preview-b-v2` (previous v1 caches remain untouched for rollback).
 
-The official Nano recipe uses `--load-format mistral` (Flash TP4 uses
-`runai_streamer` with distributed loading). Both replicas auto-select
-`mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts`, take the Hopper Humming
-W4A16 routed-expert path on SM120, and default to `fp8_ds_mla` KV cache.
+Measured single-GPU speedup vs prior `sha256:3f48d3d2...` baseline (`EXPERIMENTS.md`):
+- **c1 decode**: `103.2 → 290.2 tok/s` (**2.81×**, step `19.97 → 7.62 ms`, TTFT `355 → 60 ms`)
+- **c4 / c8 / c16 aggregate**: `250 → 682` (**2.73×**) / `383 → 1,087` (**2.84×**) / `526 → 1,675 tok/s` (**3.18×**)
+- **c32 shared-prefix**: **3,324 tok/s** aggregate (`127 tok/s` per stream, `297 ms` TTFT p50, `0` preemptions)
+- **Cold prefill**: `4.6k → 14.9k tok/s` (~3K), `10.0k → 18.9k tok/s` (~29.5K), `9.5k → 18.5k tok/s` (~114K), exact 247K needle recall in `14.0s` (`17.6k tok/s`).
 
 ## Start, inspect, and operate
 
-Precreate the cache directories, then start one replica at a time so model
-loading does not compete for host RAM/page cache unnecessarily:
+Precreate the v2 cache directories, then roll one replica at a time while its peer serves:
 
 ```bash
 ssh node06 'install -d -m 0755 \
-  /prod/engine-cache-vllm-nemochonk-nano-preview \
-  /prod/engine-cache-vllm-nemochonk-nano-preview-b'
+  /prod/engine-cache-vllm-nemochonk-nano-preview-v2 \
+  /prod/engine-cache-vllm-nemochonk-nano-preview-b-v2'
 cd /home/luke/inference/nemochonk_nano_95b
 flock --nonblock /run/lock/ramjet-node06-deployment.lock \
   docker compose -f docker-compose.yaml up -d --no-deps nemochonk-nano-95b-preview
@@ -86,26 +70,12 @@ curl -fsS http://127.0.0.1:8072/v1/models
 curl -fsS http://127.0.0.1:8073/v1/models
 ```
 
-`glm53sm120-b` remains the serving GLM pair; do not stop it during Nano
-startup. Recreating one Nano service uses the same file and `--no-deps`; the
-other service and the LB are untouched. The common deployment lock
-`/run/lock/ramjet-node06-deployment.lock` is mandatory for mutate/verify
-intervals.
-
 ## Validate
 
 ```bash
 python3 deploy/nemochonk_nano_95b/validate-compose.py
 ```
 
-The validator fails closed on both image IDs, model repository/revision and
-read-only checkpoint mounts, GPU/port/cpuset assignments, distinct writable
-caches, MTP/parser/TP1/1M flags, and the Docker-socket ban.
-
 ## Rollback
 
-Stop the two Nano containers (or just `nemochonk-nano-95b-preview-b` for a
-single-replica rollback), then start the previously stopped stacks and recreate
-the prior LB topology as described in `deploy/nemochonk_flash_422b/README.md`.
-Containers stopped on purpose remain stopped across reboots with `restart:
-unless-stopped`.
+Restore `docker-compose.yaml.bak-pre-2x-preview-20261230` (or pin `sha256:3f48d3d2...` with the preserved `/prod/engine-cache-vllm-nemochonk-nano-preview{,-b}` caches) and recreate one replica at a time under `/run/lock/ramjet-node06-deployment.lock`.

@@ -13550,3 +13550,44 @@ LB & client wiring:
   `/home/luke/inference/qwen38_glm53_kev/`, and recreate `ds4-loadbalancer`
   under `/run/lock/ramjet-node06-deployment.lock`.
 
+
+
+## 2026-12-30 — NemoChonk-Nano-95B-A7B-Preview SM120 optimization (isolated GPU 7 canary → 2× TP1 rollout)
+
+### Setup and isolation
+- **Hardware / Shape**: node06, 1× RTX PRO 6000 Blackwell 96 GiB (SM120, 350 W cap, GPU 7, NUMA node 1 `cpuset: 12-23,36-47`), TP1 `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`001e8a39c5a0559a4da5683056bcc5547f0a2a18`), `--max-model-len=1048576`.
+- **Isolation**: single-homed production Nano traffic onto GPU 6 (`nemochonk-nano-95b-preview`, `:8072`) by temporarily removing upstream 3 from `ds4-loadbalancer` (`docker-compose.yaml.bak-pre-nano-opt-20261230`), verified `:8073` drained (`running=0, waiting=0`), and ran every benchmark cell directly against `http://127.0.0.1:8073` wrapped in `bench/node06_gpu_guard.py` (46°C start / 50°C intake abort).
+- **Harness**: `bench/nemochonk_bench.py` with fresh cryptographic salts per cell and exact pre/post native vLLM `/metrics` counter deltas (100% request & generation-token reconciliation, 0 preemptions across all cells). Raw JSON results and thermal journals stored under `/home/luke/inference/nemochonk_nano_95b/.experiments/20261230-*` on node06.
+- **Images**:
+  - Baseline: `ramjet/nemochonk-vllm:sm120-961a335-pr22-fi` (`sha256:3f48d3d2509eef2fe2161c527f12770eb77270846172f862501e46c2746928c7`), CUTLASS MXFP8, Humming W4A16 MoE, unfused FLA GDP, BF16 draft `lm_head`, `--max-num-batched-tokens=2048`, `--max-num-seqs=32`.
+  - Candidate (`deploy/nemochonk_nano_95b/Dockerfile.sm120`): `ramjet/nemochonk-vllm:sm120-07d5c5cc` (`sha256:92768bf60113b97f73eafba1ae995be7bf6a43e6e7d8a25f5d822051571ff109`), layering `shisa-ai/Mistral5-NemoChonk-Preview@07d5c5cc1216c6513425024a1da11646819e3a2d` (pure Python/Triton) + `humming-kernels==0.1.21.post1` (`--no-deps`, keeping `nvidia-cublas==13.8.2.12` and `nvidia-nccl-cu13==2.32.3` intact): Humming MXFP8/NVFP4/MXFP4 linears, SM120 Humming W4A8 MoE, fused Triton GDP decode, fused SM120 paged MQA+top-k prefill indexer (`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=1536`), NVFP4 MTP draft `lm_head` + `mistral5-mtp-draft-vocab-alpha128k.txt` + dynamic MTP depth, compact CUDA graphs, and Mistral plain-text grammar crash fix (PR `#37`, fixing 2 live HTTP 500 `grammar rejected tokens` errors seen on `:8072`).
+
+### Before → after ladder (single RTX PRO 6000 GPU 7, 1M context)
+
+| Metric | Stage 0: Baseline (`3f48d3d2`) | Stage 2: SM120 v2, 100% orig precision (`5888/32`) | Stage 3A: SM120 v2 + online NVFP4/MXFP4 (`5888/32`) | Stage 3B (promoted): + `batch=8192, seqs=64` | Delta (Baseline → 3B) |
+|---|---:|---:|---:|---:|---:|
+| Correctness smoke | 6/6 | 6/6 | 6/6 | **6/6** | parity (plus PR #37 fix) |
+| Quality parity (10 greedy items) | 10/10* | 10/10* | 10/10 (100%) | **10/10 (100%)** | parity |
+| Model VRAM / 1M KV pool | 59.74 GiB / 5,230,543 tok | 60.36 GiB / 4,930,363 tok | 56.56 GiB / 5,530,724 tok | **56.59 GiB / 5,186,681 tok** | −3.15 GiB VRAM, 4.95× 1M |
+| Warm init/graph time | 142.4 s | 147.7 s (cold JIT) | 49.7 s | **57.2 s** | −60% startup |
+| **c1 decode** (512 out, stream med) | 103.24 tok/s (`19.97 ms/step`) | 214.74 tok/s (`10.24 ms/step`) | 288.98 tok/s (`7.62 ms/step`) | **290.18 tok/s (`7.62 ms/step`)** | **+181.1% (2.81×)** |
+| **c1 TTFT p50** | 354.6 ms | 61.0 ms | 57.5 ms | **60.1 ms** | **−83.1% (5.9×)** |
+| **c4 agg / TTFT p50** (256 out) | 249.82 tok/s / 1,082.3 ms | 537.68 tok/s / 127.8 ms | 640.41 tok/s / 129.4 ms | **681.92 tok/s / 129.8 ms** | **+173.0% (2.73×) / 8.3× TTFT** |
+| **c8 agg / TTFT p50** (256 out) | 383.32 tok/s / 2,017.6 ms | 915.26 tok/s / 222.0 ms | 1,112.44 tok/s / 209.8 ms | **1,086.84 tok/s / 219.9 ms** | **+183.5% (2.84×) / 9.2× TTFT** |
+| **c16 agg / TTFT p50** (256 out) | 526.04 tok/s / 3,711.3 ms | 1,430.10 tok/s / 357.5 ms | 1,739.09 tok/s / 236.9 ms | **1,675.05 tok/s / 258.4 ms** | **+218.4% (3.18×) / 14.4× TTFT** |
+| **Cold prefill ~3K** | 629.3 ms (4,642 tok/s) | 223.5 ms (13,116 tok/s) | 205.4 ms (14,238 tok/s) | **211.5 ms (14,858 tok/s)** | **+220.1% (3.20×)** |
+| **Cold prefill ~29.5K** | 2,975.1 ms (9,959 tok/s) | 1,791.0 ms (16,555 tok/s) | 1,600.2 ms (18,403 tok/s) | **1,556.0 ms (18,926 tok/s)** | **+90.0% (1.90×)** |
+| **Cold prefill ~114–123K** | 12,884.8 ms (9,536 tok/s) | 7,587.3 ms (16,254 tok/s) | 6,558.9 ms (18,802 tok/s) | **6,189.2 ms (18,457 tok/s)** | **+93.6% (1.94×)** |
+| **Preemptions / Reconciliation** | 0 / 100% exact | 0 / 100% exact | 0 / 100% exact | **0 / 100% exact** | clean |
+
+*\*Stage 0 and Stage 2 initially logged 9/10 because the `mod_1` fixture asserted `61` when `2^20 mod 97 = 6`; both engines returned the exact mathematical answer `6`, fixed in `bench/nemochonk_bench.py` before Stage 3A.*
+
+### Additional Stage 3B stress & long-context gates (GPU 7)
+- **Shared-prefix c32 (1.6K prefix, 256 out, 1 GPU)**: `32/32` OK, **3,323.93 tok/s** aggregate (**126.86 tok/s** per stream), TTFT p50 **297.1 ms** / p95 **309.8 ms**, **95.59%** native prefix cache hit, MTP **2.42**, `0` preemptions.
+- **Shared-prefix c64 (1.6K prefix, 256 out, 1 GPU)**: `64/64` OK, **1,759.98 tok/s** aggregate, **47.98%** native prefix cache hit (all 64 cold prefills arrived simultaneously), MTP **2.43**, `0` preemptions.
+- **247,450-token cold needle recall**: exact token retrieved in both reasoning and content (`finish_reason=stop`), TTFT **14.03 s** (**17,635 tok/s** cold prefill at 247K context), `prompt_tokens_details` populated (`created_cache_tokens=246400`).
+- **Thermal & memory headroom (`20261230-stage3b-batch8192-seqs64-thermal.jsonl`, `status=passed`)**: max intake air **29.0°C** (ceiling 50°C), GPU 7 max temp **54.0°C**, max power **361.0 W** (transient peak around 350 W cap), max GPU memory-controller utilization rose from ~58–63% (baseline) to **82.0%**.
+
+### Verdict & rollback
+**Promoted Stage 3B** to both `nemochonk-nano-95b-preview` (GPU 6) and `nemochonk-nano-95b-preview-b` (GPU 7) via zero-downtime rolling cutover, updated `RJ_ROUTE_KV_CAPACITY_TOKENS` / `RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS` to `5186681` and `RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS` to `18500` for Nano in `deploy/qwen38_glm53_kev/docker-compose.yaml`, and synced `helixml/infra`.
+Rollback: restore `deploy/nemochonk_nano_95b/docker-compose.yaml.bak-pre-2x-preview-20261230` (image `sha256:3f48d3d2...`, preserved v1 caches) and `deploy/qwen38_glm53_kev/docker-compose.yaml.bak-pre-nano-opt-20261230` under `/run/lock/ramjet-node06-deployment.lock`.

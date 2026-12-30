@@ -26,10 +26,10 @@ moved off a replica whose modelled long residents would overflow its KV pool.
 |---|---|---|
 | `glm53sm120-b` | 500,000 | 4,000,000 (150G HiCache) |
 | `nemochonk-flash-422b` | 2,869,893 | none |
-| `nemochonk-nano-95b-preview` | 5,230,543 | none |
-| `nemochonk-nano-95b-preview-b` | 5,230,543 | none |
+| `nemochonk-nano-95b-preview` | 5,186,681 | none |
+| `nemochonk-nano-95b-preview-b` | 5,186,681 | none |
 
-Calibrated saturation prefill rates are `12000,24000,16000,16000` tok/s, using
+Calibrated saturation prefill rates are `12000,24000,18500,18500` tok/s, using
 `RJ_ROUTE_POLICY=sticky_until_saturated` (`max_ttft_penalty_ms=1000`,
 `affinity_threshold=0.35`) and `RJ_ROUTE_ADAPTIVE_COST_MODE=enforce`.
 `RJ_CACHE_ISOLATION=principal` with injected `cache_salt` isolates minted
@@ -109,5 +109,11 @@ measured in HW-FLASH-01) to
 rollback and comparison. On 2026-12-30 `nemochonk-nano-95b-uncensored` was
 dropped and GPU 7 was reassigned to a second `nemochonk-nano-95b-preview` TP1
 replica (`nemochonk-nano-95b-preview-b`), forming a 2× TP1 pool for Nano
-Preview. The old six-upstream render is backed up on node06 as
-`docker-compose.pre-nemochonk-20261229.yaml`.
+Preview. Later on 2026-12-30, both Nano Preview replicas were upgraded to the
+SM120-tuned vLLM image (`sha256:92768bf6...`, Humming W4A8 MoE/MXFP8/NVFP4,
+fused Triton GDP decode, fused SM120 indexer, NVFP4 draft `lm_head` + alpha128k
+draft vocab + dynamic MTP, `max-num-batched-tokens=8192`, `max-num-seqs=64`),
+lifting single-GPU Nano decode from 103 to 290 tok/s c1 (1,675 tok/s c16; 3,324
+tok/s c32 shared-prefix) and calibrating Nano KV capacity to 5,186,681 tokens
+and saturation prefill rate to 18,500 tok/s. The old six-upstream render is
+backed up on node06 as `docker-compose.pre-nemochonk-20261229.yaml`.

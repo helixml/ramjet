@@ -14,11 +14,12 @@ ROOT = pathlib.Path(__file__).resolve().parent
 COMPOSE = ROOT / "docker-compose.yaml"
 EXPECTED_IMAGE = (
     "sha256:"
-    "3f48d3d2509eef2fe2161c527f12770eb77270846172f862501e46c2746928c7"
+    "92768bf60113b97f73eafba1ae995be7bf6a43e6e7d8a25f5d822051571ff109"
 )
 SHA256_IMAGE_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-EXPECTED_RUNTIME_REPO = "mistral/Mistral5-NemoChonk-Preview"
-EXPECTED_RUNTIME_REV = "961a33537c7d7a41c9e11303f4cc7f331a185ec7"
+EXPECTED_RUNTIME_REPO = "shisa-ai/Mistral5-NemoChonk-Preview"
+EXPECTED_RUNTIME_REV = "07d5c5cc1216c6513425024a1da11646819e3a2d"
+EXPECTED_HUMMING_KERNELS = "0.1.21.post1"
 EXPECTED_BASE_IMAGE = (
     "vllm/vllm-openai@sha256:"
     "375135fb0a923b3172e5a87f4d403cb5c15c3620a004426ab57b5807a4b6ccb0"
@@ -32,7 +33,7 @@ EXPECTED_ENGINES = {
     "nemochonk-nano-95b-preview": {
         "port": "8072",
         "device": "6",
-        "cache": "/prod/engine-cache-vllm-nemochonk-nano-preview",
+        "cache": "/prod/engine-cache-vllm-nemochonk-nano-preview-v2",
         "repo": EXPECTED_MODEL_REPO,
         "rev": EXPECTED_MODEL_REV,
         "model_dir": EXPECTED_MODEL_DIR,
@@ -40,11 +41,30 @@ EXPECTED_ENGINES = {
     "nemochonk-nano-95b-preview-b": {
         "port": "8073",
         "device": "7",
-        "cache": "/prod/engine-cache-vllm-nemochonk-nano-preview-b",
+        "cache": "/prod/engine-cache-vllm-nemochonk-nano-preview-b-v2",
         "repo": EXPECTED_MODEL_REPO,
         "rev": EXPECTED_MODEL_REV,
         "model_dir": EXPECTED_MODEL_DIR,
     },
+}
+EXPECTED_QUANT_CONFIG = {
+    "targets": {
+        "re:.*lm_head$": "nvfp4_weight_only",
+        r"re:.*self_attn\.wqkv_gate$": "mxfp4",
+        r"re:.*\.mlp\.w[12]$": "nvfp4_weight_only",
+        r"re:.*shared_experts\.w2$": "nvfp4_weight_only",
+    }
+}
+EXPECTED_SPEC_CONFIG = {
+    "method": "mtp",
+    "num_speculative_tokens": 3,
+    "draft_lm_head_quantization": "nvfp4",
+    "draft_vocab_file": "/opt/mistral5-vllm/mistral5-mtp-draft-vocab-alpha128k.txt",
+    "num_speculative_tokens_per_batch_size": [[1, 4, 3], [5, 64, 2]],
+}
+EXPECTED_COMPILATION_CONFIG = {
+    "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8, 16, 32, 64],
+    "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
 }
 
 
@@ -110,7 +130,7 @@ def validate(config: dict) -> None:
             "ai.ramjet.model.revision": expected["rev"],
             "ai.ramjet.runtime.repository": EXPECTED_RUNTIME_REPO,
             "ai.ramjet.runtime.revision": EXPECTED_RUNTIME_REV,
-            "ai.ramjet.runtime.local-dir-patch": "pull/22",
+            "ai.ramjet.runtime.humming-kernels": EXPECTED_HUMMING_KERNELS,
             "ai.ramjet.runtime.base-image": EXPECTED_BASE_IMAGE,
             "ai.ramjet.runtime.precompiled-wheel-commit": EXPECTED_WHEEL_COMMIT,
         }
@@ -123,6 +143,7 @@ def validate(config: dict) -> None:
             ("CUDA_DEVICE_ORDER", "PCI_BUS_ID"),
             ("HF_HUB_OFFLINE", "1"),
             ("TRANSFORMERS_OFFLINE", "1"),
+            ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1536"),
             ("TORCHINDUCTOR_CACHE_DIR", "/root/.cache/torchinductor"),
             ("TRITON_CACHE_DIR", "/root/.cache/triton"),
             ("CUDA_CACHE_PATH", "/root/.cache/nv/ComputeCache"),
@@ -179,17 +200,32 @@ def validate(config: dict) -> None:
             "--tokenizer-mode": "mistral",
             "--config-format": "mistral",
             "--load-format": "mistral",
-            "--speculative-config": '{"method": "mtp", "num_speculative_tokens": 3}',
+            "--linear-backend": "humming",
             "--reasoning-parser": "mistral",
             "--tool-call-parser": "mistral",
             "--max-model-len": "1048576",
-            "--max-num-batched-tokens": "2048",
-            "--max-num-seqs": "32",
+            "--max-num-batched-tokens": "8192",
+            "--max-num-seqs": "64",
         }
         for option, value in expected_options.items():
             actual = option_value(command, option)
             if actual != value:
                 fail(f"{name} option {option} must be {value!r}, got {actual!r}")
+
+        for option, expected_json in (
+            ("--quantization-config", EXPECTED_QUANT_CONFIG),
+            ("--speculative-config", EXPECTED_SPEC_CONFIG),
+            ("--compilation-config", EXPECTED_COMPILATION_CONFIG),
+        ):
+            raw = option_value(command, option)
+            if raw is None:
+                fail(f"{name} missing required option {option}")
+            # docker compose config --format json re-escapes literal '$' as '$$'
+            # for round-tripping; normalize before validating JSON payload.
+            parsed = json.loads(raw.replace("$$", "$"))
+            if parsed != expected_json:
+                fail(f"{name} option {option} must be {expected_json!r}, got {parsed!r}")
+
         if option_value(command, "--gpu-memory-utilization") is not None:
             fail(f"{name} must leave gpu_memory_utilization unset for the extensible KV cache")
         for flag in (

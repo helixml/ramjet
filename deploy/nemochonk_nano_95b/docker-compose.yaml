@@ -10,14 +10,20 @@
 # engine (GPUs 0-3) are deliberately absent, so either Nano replica can be
 # recreated while its peers serve.
 #
-# Both replicas use the same locally built SM120 vLLM image (PR #7 SM12x
-# Hopper paths + PR #22 local-directory checkpoint scan fix). Build recipe and
-# patch are in deploy/nemochonk_flash_422b/{Dockerfile.sm120,vllm-sm120.patch}.
+# Both replicas run the SM120-tuned vLLM image (ramjet/nemochonk-vllm:sm120-07d5c5cc,
+# built via deploy/nemochonk_nano_95b/Dockerfile.sm120): Humming MXFP8/NVFP4/MXFP4
+# linears, SM120 Humming W4A8 MoE, fused Triton GDP decode, fused SM120 paged
+# MQA+top-k prefill indexer, NVFP4 MTP draft lm_head + alpha128k draft vocab +
+# dynamic depth [[1,4,3],[5,64,2]], online NVFP4/MXFP4 targets (lm_head,
+# wqkv_gate, dense MLP w1/w2, shared_experts.w2), compact CUDA graph grids, and
+# the Mistral plain-text grammar fix (PR #37). Qualified 2026-12-30 on GPU 7:
+# 290 tok/s c1 (2.81x), 1,675 tok/s c16 (3.18x), 3,324 tok/s c32 shared-prefix,
+# 18.9k tok/s cold prefill, 100% 247K needle recall, 5.19M KV tokens at 1M ctx.
 
 name: nemochonk_nano_95b
 
 x-nemochonk-engine: &nemochonk-engine
-  image: sha256:3f48d3d2509eef2fe2161c527f12770eb77270846172f862501e46c2746928c7
+  image: sha256:92768bf60113b97f73eafba1ae995be7bf6a43e6e7d8a25f5d822051571ff109
   pull_policy: never
   entrypoint: ["vllm", "serve"]
   restart: unless-stopped
@@ -33,15 +39,17 @@ x-nemochonk-engine: &nemochonk-engine
   labels:
     ai.ramjet.model.repository: mistralai/NemoChonk-Nano-95B-A7B-Preview
     ai.ramjet.model.revision: 001e8a39c5a0559a4da5683056bcc5547f0a2a18
-    ai.ramjet.runtime.repository: mistral/Mistral5-NemoChonk-Preview
-    ai.ramjet.runtime.revision: 961a33537c7d7a41c9e11303f4cc7f331a185ec7
-    ai.ramjet.runtime.local-dir-patch: pull/22
+    ai.ramjet.runtime.repository: shisa-ai/Mistral5-NemoChonk-Preview
+    ai.ramjet.runtime.revision: 07d5c5cc1216c6513425024a1da11646819e3a2d
+    ai.ramjet.runtime.humming-kernels: 0.1.21.post1
     ai.ramjet.runtime.base-image: vllm/vllm-openai@sha256:375135fb0a923b3172e5a87f4d403cb5c15c3620a004426ab57b5807a4b6ccb0
     ai.ramjet.runtime.precompiled-wheel-commit: 5443de9e975463966b139b7d0432f074b3f0cfc2
   environment:
     CUDA_DEVICE_ORDER: PCI_BUS_ID
     HF_HUB_OFFLINE: "1"
     TRANSFORMERS_OFFLINE: "1"
+    # Caps fused SM120 sparse-indexer prefill logits scratch for 1M context.
+    VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "1536"
     TORCHINDUCTOR_CACHE_DIR: /root/.cache/torchinductor
     TRITON_CACHE_DIR: /root/.cache/triton
     CUDA_CACHE_PATH: /root/.cache/nv/ComputeCache
@@ -55,21 +63,24 @@ x-nemochonk-engine: &nemochonk-engine
     - --tokenizer-mode=mistral
     - --config-format=mistral
     - --load-format=mistral
-    # Built-in 3-token MTP drafter; recommended by the model release notes.
+    - --linear-backend=humming
+    # Online SM120 targets qualified in EXPERIMENTS.md (2026-12-30): drops
+    # model VRAM from 59.7 to 56.6 GiB while lifting decode 215 -> 290 tok/s c1.
+    # Omit --quantization-config for 100% original checkpoint precision (~215 tok/s).
+    - --quantization-config
+    - '{"targets":{"re:.*lm_head$$":"nvfp4_weight_only","re:.*self_attn\\.wqkv_gate$$":"mxfp4","re:.*\\.mlp\\.w[12]$$":"nvfp4_weight_only","re:.*shared_experts\\.w2$$":"nvfp4_weight_only"}}'
+    # Built-in MTP drafter with NVFP4 draft lm_head, 131K draft vocab, and
+    # dynamic depth (3 tokens for batch 1-4, 2 tokens for batch 5-64).
     - --speculative-config
-    - '{"method": "mtp", "num_speculative_tokens": 3}'
+    - '{"method":"mtp","num_speculative_tokens":3,"draft_lm_head_quantization":"nvfp4","draft_vocab_file":"/opt/mistral5-vllm/mistral5-mtp-draft-vocab-alpha128k.txt","num_speculative_tokens_per_batch_size":[[1,4,3],[5,64,2]]}'
+    - --compilation-config
+    - '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64],"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,32,64,128,256,512]}'
     - --reasoning-parser=mistral
     - --tool-call-parser=mistral
     - --enable-auto-tool-choice
-    # vLLM's extensible KV cache sizes itself from measured free memory at
-    # gpu_memory_utilization=1.0 (its default) but keeps the full warmup
-    # activation peak plus a 75% margin free. On a 95 GiB GPU the default
-    # 8192-token/256-seq warmup peaked at ~16 GiB activations and ~9 GiB
-    # CUDA graphs, leaving 0 blocks. Capping the prefill batch and sequence
-    # count shrinks both so the extensible cache can hold the 1M context.
     - --max-model-len=${MAX_MODEL_LEN:-1048576}
-    - --max-num-batched-tokens=${MAX_NUM_BATCHED_TOKENS:-2048}
-    - --max-num-seqs=${MAX_NUM_SEQS:-32}
+    - --max-num-batched-tokens=${MAX_NUM_BATCHED_TOKENS:-8192}
+    - --max-num-seqs=${MAX_NUM_SEQS:-64}
     - --enable-prefix-caching
     - --enable-chunked-prefill
     - --enable-prompt-tokens-details
@@ -82,7 +93,7 @@ services:
       - "127.0.0.1:8072:8000"
     volumes:
       - ${NEMOCHONK_NANO_PREVIEW_MODEL_DIR:-/prod/models/mistralai/NemoChonk-Nano-95B-A7B-Preview-001e8a39}:/models/model:ro
-      - ${NEMOCHONK_NANO_PREVIEW_CACHE_DIR:-/prod/engine-cache-vllm-nemochonk-nano-preview}:/root/.cache
+      - ${NEMOCHONK_NANO_PREVIEW_CACHE_DIR:-/prod/engine-cache-vllm-nemochonk-nano-preview-v2}:/root/.cache
     deploy:
       resources:
         reservations:
@@ -96,7 +107,7 @@ services:
       - "127.0.0.1:8073:8000"
     volumes:
       - ${NEMOCHONK_NANO_PREVIEW_MODEL_DIR:-/prod/models/mistralai/NemoChonk-Nano-95B-A7B-Preview-001e8a39}:/models/model:ro
-      - ${NEMOCHONK_NANO_PREVIEW_B_CACHE_DIR:-/prod/engine-cache-vllm-nemochonk-nano-preview-b}:/root/.cache
+      - ${NEMOCHONK_NANO_PREVIEW_B_CACHE_DIR:-/prod/engine-cache-vllm-nemochonk-nano-preview-b-v2}:/root/.cache
     deploy:
       resources:
         reservations:
