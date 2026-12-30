@@ -24,22 +24,26 @@ EXPECTED_BASE_IMAGE = (
     "375135fb0a923b3172e5a87f4d403cb5c15c3620a004426ab57b5807a4b6ccb0"
 )
 EXPECTED_WHEEL_COMMIT = "5443de9e975463966b139b7d0432f074b3f0cfc2"
+EXPECTED_MODEL_NAME = "nemochonk-nano-95b-preview"
+EXPECTED_MODEL_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+EXPECTED_MODEL_REV = "001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+EXPECTED_MODEL_DIR = "/prod/models/mistralai/NemoChonk-Nano-95B-A7B-Preview-001e8a39"
 EXPECTED_ENGINES = {
     "nemochonk-nano-95b-preview": {
         "port": "8072",
         "device": "6",
         "cache": "/prod/engine-cache-vllm-nemochonk-nano-preview",
-        "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-        "rev": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
-        "model_dir": "/prod/models/mistralai/NemoChonk-Nano-95B-A7B-Preview-001e8a39",
+        "repo": EXPECTED_MODEL_REPO,
+        "rev": EXPECTED_MODEL_REV,
+        "model_dir": EXPECTED_MODEL_DIR,
     },
-    "nemochonk-nano-95b-uncensored": {
+    "nemochonk-nano-95b-preview-b": {
         "port": "8073",
         "device": "7",
-        "cache": "/prod/engine-cache-vllm-nemochonk-nano-uncensored",
-        "repo": "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored",
-        "rev": "28870e67e910b65a31057fac5b6d11a291d1cdb6",
-        "model_dir": "/prod/models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored-28870e67",
+        "cache": "/prod/engine-cache-vllm-nemochonk-nano-preview-b",
+        "repo": EXPECTED_MODEL_REPO,
+        "rev": EXPECTED_MODEL_REV,
+        "model_dir": EXPECTED_MODEL_DIR,
     },
 }
 
@@ -168,7 +172,7 @@ def validate(config: dict) -> None:
         if not command or command[0] != "/models/model":
             fail(f"{name} command must start with the /models/model checkpoint path")
         expected_options = {
-            "--served-model-name": name,
+            "--served-model-name": EXPECTED_MODEL_NAME,
             "--host": "0.0.0.0",
             "--port": "8000",
             "--tensor-parallel-size": "1",

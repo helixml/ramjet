@@ -14,7 +14,7 @@ results are retained for comparison and rollback.
 | `glm53_flash_sm120` | `glm53sm120-b` | 4-5 | 8062 | `glm-5.3-flash` (alias `glm-5.3-flash-uncensored`) |
 | `nemochonk_flash_422b` | `nemochonk-flash-422b` | 0-3 | 8071 | `nemochonk-flash-422b-derisked` |
 | `nemochonk_nano_95b` | `nemochonk-nano-95b-preview` | 6 | 8072 | `nemochonk-nano-95b-preview` |
-| `nemochonk_nano_95b` | `nemochonk-nano-95b-uncensored` | 7 | 8073 | `nemochonk-nano-95b-uncensored` |
+| `nemochonk_nano_95b` | `nemochonk-nano-95b-preview-b` | 7 | 8073 | `nemochonk-nano-95b-preview` |
 
 `glm53sm120-c`, `qwen4-sg-e0`/`e1`, and `cyber-frost-35b-a`/`b` are stopped
 (not removed) as the previous-topology rollback path. The Ramjet LB project

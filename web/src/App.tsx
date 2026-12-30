@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
+import { ChevronLeft, ChevronRight } from "lucide-react"
 import { useDashboardData } from "@/hooks/useDashboardData"
 import { useTokenHistory } from "@/hooks/useTokenHistory"
 import { TopBar } from "@/components/TopBar"
@@ -17,6 +18,7 @@ import { TabBar, useTabs, type TabDef } from "@/components/Tabs"
 import { TokenDetail } from "@/components/TokenDetail"
 import { ManagementTab, type ManagementSection } from "@/components/ManagementTab"
 import { UsageTab } from "@/components/UsageTab"
+import { Button } from "@/components/ui/button"
 import {
   Card,
   CardContent,
@@ -158,6 +160,9 @@ function ChartGrid({ cards, loading }: { cards: ChartCardProps[]; loading?: bool
   )
 }
 
+/** Number of models shown per page in the Overview token-usage card. */
+const MODEL_USAGE_PAGE_SIZE = 5
+
 function ModelTokenUsageCard({
   models,
   days,
@@ -169,6 +174,7 @@ function ModelTokenUsageCard({
   loading: boolean
   error: string | null
 }) {
+  const [page, setPage] = useState(0)
   const rows = useMemo(
     () =>
       models
@@ -176,17 +182,58 @@ function ModelTokenUsageCard({
         .sort((a, b) => b.total - a.total || a.model.localeCompare(b.model)),
     [models],
   )
+  const pages = Math.max(1, Math.ceil(rows.length / MODEL_USAGE_PAGE_SIZE))
+  const currentPage = Math.min(page, pages - 1)
+  useEffect(() => {
+    if (page > pages - 1) setPage(pages - 1)
+  }, [page, pages])
+
+  const visibleRows = rows.slice(
+    currentPage * MODEL_USAGE_PAGE_SIZE,
+    (currentPage + 1) * MODEL_USAGE_PAGE_SIZE,
+  )
   const allTokens = rows.reduce((sum, row) => sum + row.total, 0)
+  const from = rows.length === 0 ? 0 : currentPage * MODEL_USAGE_PAGE_SIZE + 1
+  const to = Math.min(rows.length, (currentPage + 1) * MODEL_USAGE_PAGE_SIZE)
 
   return (
     <Card aria-busy={loading || undefined}>
       <CardHeader>
-        <CardTitle>Token use by model</CardTitle>
-        <CardDescription>
-          {error
-            ? `breakdown unavailable — ${error}`
-            : `${days} days · cached tokens are included in prompt`}
-        </CardDescription>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <CardTitle>Token use by model</CardTitle>
+            <CardDescription>
+              {error
+                ? `breakdown unavailable — ${error}`
+                : `${days} days · cached tokens are included in prompt`}
+            </CardDescription>
+          </div>
+          {!loading && pages > 1 ? (
+            <div className="flex shrink-0 items-center gap-0.5 text-[11px] text-muted-foreground tabular-nums">
+              <span>
+                {from}–{to} of {rows.length}
+              </span>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Previous models page"
+                disabled={currentPage <= 0}
+                onClick={() => setPage(currentPage - 1)}
+              >
+                <ChevronLeft />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="Next models page"
+                disabled={currentPage >= pages - 1}
+                onClick={() => setPage(currentPage + 1)}
+              >
+                <ChevronRight />
+              </Button>
+            </div>
+          ) : null}
+        </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
         {loading ? (
@@ -196,7 +243,7 @@ function ModelTokenUsageCard({
         ) : rows.length === 0 ? (
           <div className="text-muted-foreground py-2 text-xs">No per-model usage recorded yet.</div>
         ) : (
-          rows.map((row) => (
+          visibleRows.map((row) => (
             <div key={row.model} className="rounded-md border border-border/70 px-2.5 py-2">
               <div className="flex items-baseline justify-between gap-3">
                 <span className="min-w-0 truncate text-xs font-medium" title={row.model}>
@@ -914,6 +961,8 @@ function Dashboard({
             topology={summary?.topology ?? []}
             latest={latest}
             gpus={displayGpus}
+            gpuRows={gpuRows}
+            rangeSeconds={rangeSeconds}
             engineCacheTiers={engineCacheTiers}
           />
           <AdaptiveTopology gpus={displayGpus} />

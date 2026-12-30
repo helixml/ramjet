@@ -47,7 +47,7 @@ class QwenGlmKevDeployTests(unittest.TestCase):
                 "http://glm53sm120-b:8000",
                 "http://nemochonk-flash-422b:8000",
                 "http://nemochonk-nano-95b-preview:8000",
-                "http://nemochonk-nano-95b-uncensored:8000",
+                "http://nemochonk-nano-95b-preview-b:8000",
             ],
         )
         self.assertEqual(

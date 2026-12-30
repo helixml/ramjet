@@ -247,8 +247,13 @@ export function mockTokens(days: number): TokenHistory {
     bucket_seconds: 3600,
     buckets,
     models: [
-      { model: "qwen3.8-flash-next", buckets: split(0.68) },
-      { model: "glm-5.3-flash", buckets: split(0.32) },
+      { model: "glm-5.3-flash", buckets: split(0.46) },
+      { model: "nemochonk-flash-422b-derisked", buckets: split(0.22) },
+      { model: "nemochonk-nano-95b-preview", buckets: split(0.14) },
+      { model: "cyber-frost-35b", buckets: split(0.08) },
+      { model: "qwen4-35b-a3b", buckets: split(0.05) },
+      { model: "zero-cool-mini", buckets: split(0.03) },
+      { model: "qwen3.8-flash-next", buckets: split(0.02) },
     ],
   }
 }

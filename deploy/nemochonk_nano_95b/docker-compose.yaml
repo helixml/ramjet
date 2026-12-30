@@ -1,21 +1,18 @@
 # Canonical source: helixml/ramjet/deploy/nemochonk_nano_95b/docker-compose.yaml
 #
-# node06 TP1 replicas for the two NemoChonk-Nano-95B-A7B variants on single
+# node06 2x TP1 replicas for mistralai/NemoChonk-Nano-95B-A7B-Preview on single
 # RTX PRO 6000 Blackwell (SM120) GPUs 6 and 7 (NUMA node 1):
-#   * nemochonk-nano-95b-preview    <- mistralai/NemoChonk-Nano-95B-A7B-Preview
-#   * nemochonk-nano-95b-uncensored <- OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored
+#   * nemochonk-nano-95b-preview   (GPU 6, :8072) -> nemochonk-nano-95b-preview
+#   * nemochonk-nano-95b-preview-b (GPU 7, :8073) -> nemochonk-nano-95b-preview
 #
-# This is an independent Compose project. The shared Ramjet load balancer and
-# the GLM-5.3-Flash TP2 pair (glm53sm120-b on GPUs 4-5) and Flash-422B TP4
+# This is an independent Compose project. The shared Ramjet load balancer,
+# GLM-5.3-Flash TP2 pair (glm53sm120-b on GPUs 4-5), and Flash-422B TP4
 # engine (GPUs 0-3) are deliberately absent, so either Nano replica can be
 # recreated while its peers serve.
 #
-# Both variants use the same locally built SM120 vLLM image (PR #7 SM12x
+# Both replicas use the same locally built SM120 vLLM image (PR #7 SM12x
 # Hopper paths + PR #22 local-directory checkpoint scan fix). Build recipe and
 # patch are in deploy/nemochonk_flash_422b/{Dockerfile.sm120,vllm-sm120.patch}.
-# The two checkpoints differ only in 72 dense residual-writer tensors (blocks
-# 8-35); MXFP4 routed experts, vision tower, MTP drafter, and router are
-# byte-identical, so this pair is a controlled refusal/performance A/B.
 
 name: nemochonk_nano_95b
 
@@ -33,6 +30,14 @@ x-nemochonk-engine: &nemochonk-engine
     memlock: -1
     stack: 67108864
     nofile: {soft: 1048576, hard: 1048576}
+  labels:
+    ai.ramjet.model.repository: mistralai/NemoChonk-Nano-95B-A7B-Preview
+    ai.ramjet.model.revision: 001e8a39c5a0559a4da5683056bcc5547f0a2a18
+    ai.ramjet.runtime.repository: mistral/Mistral5-NemoChonk-Preview
+    ai.ramjet.runtime.revision: 961a33537c7d7a41c9e11303f4cc7f331a185ec7
+    ai.ramjet.runtime.local-dir-patch: pull/22
+    ai.ramjet.runtime.base-image: vllm/vllm-openai@sha256:375135fb0a923b3172e5a87f4d403cb5c15c3620a004426ab57b5807a4b6ccb0
+    ai.ramjet.runtime.precompiled-wheel-commit: 5443de9e975463966b139b7d0432f074b3f0cfc2
   environment:
     CUDA_DEVICE_ORDER: PCI_BUS_ID
     HF_HUB_OFFLINE: "1"
@@ -40,19 +45,39 @@ x-nemochonk-engine: &nemochonk-engine
     TORCHINDUCTOR_CACHE_DIR: /root/.cache/torchinductor
     TRITON_CACHE_DIR: /root/.cache/triton
     CUDA_CACHE_PATH: /root/.cache/nv/ComputeCache
+  command:
+    - /models/model
+    - --served-model-name=nemochonk-nano-95b-preview
+    - --host=0.0.0.0
+    - --port=8000
+    - --tensor-parallel-size=1
+    # Mistral 5 uses the Mistral-native tokenizer/config/checkpoint schema.
+    - --tokenizer-mode=mistral
+    - --config-format=mistral
+    - --load-format=mistral
+    # Built-in 3-token MTP drafter; recommended by the model release notes.
+    - --speculative-config
+    - '{"method": "mtp", "num_speculative_tokens": 3}'
+    - --reasoning-parser=mistral
+    - --tool-call-parser=mistral
+    - --enable-auto-tool-choice
+    # vLLM's extensible KV cache sizes itself from measured free memory at
+    # gpu_memory_utilization=1.0 (its default) but keeps the full warmup
+    # activation peak plus a 75% margin free. On a 95 GiB GPU the default
+    # 8192-token/256-seq warmup peaked at ~16 GiB activations and ~9 GiB
+    # CUDA graphs, leaving 0 blocks. Capping the prefill batch and sequence
+    # count shrinks both so the extensible cache can hold the 1M context.
+    - --max-model-len=${MAX_MODEL_LEN:-1048576}
+    - --max-num-batched-tokens=${MAX_NUM_BATCHED_TOKENS:-2048}
+    - --max-num-seqs=${MAX_NUM_SEQS:-32}
+    - --enable-prefix-caching
+    - --enable-chunked-prefill
+    - --enable-prompt-tokens-details
 
 services:
   nemochonk-nano-95b-preview:
     <<: *nemochonk-engine
     container_name: nemochonk-nano-95b-preview
-    labels:
-      ai.ramjet.model.repository: mistralai/NemoChonk-Nano-95B-A7B-Preview
-      ai.ramjet.model.revision: 001e8a39c5a0559a4da5683056bcc5547f0a2a18
-      ai.ramjet.runtime.repository: mistral/Mistral5-NemoChonk-Preview
-      ai.ramjet.runtime.revision: 961a33537c7d7a41c9e11303f4cc7f331a185ec7
-      ai.ramjet.runtime.local-dir-patch: pull/22
-      ai.ramjet.runtime.base-image: vllm/vllm-openai@sha256:375135fb0a923b3172e5a87f4d403cb5c15c3620a004426ab57b5807a4b6ccb0
-      ai.ramjet.runtime.precompiled-wheel-commit: 5443de9e975463966b139b7d0432f074b3f0cfc2
     ports:
       - "127.0.0.1:8072:8000"
     volumes:
@@ -63,81 +88,17 @@ services:
         reservations:
           devices:
             - {driver: nvidia, device_ids: ["6"], capabilities: [gpu]}
-    command:
-      - /models/model
-      - --served-model-name=nemochonk-nano-95b-preview
-      - --host=0.0.0.0
-      - --port=8000
-      - --tensor-parallel-size=1
-      # Mistral 5 uses the Mistral-native tokenizer/config/checkpoint schema.
-      - --tokenizer-mode=mistral
-      - --config-format=mistral
-      - --load-format=mistral
-      # Built-in 3-token MTP drafter; recommended by the model release notes.
-      - --speculative-config
-      - '{"method": "mtp", "num_speculative_tokens": 3}'
-      - --reasoning-parser=mistral
-      - --tool-call-parser=mistral
-      - --enable-auto-tool-choice
-      # vLLM's extensible KV cache sizes itself from measured free memory at
-      # gpu_memory_utilization=1.0 (its default) but keeps the full warmup
-      # activation peak plus a 75% margin free. On a 95 GiB GPU the default
-      # 8192-token/256-seq warmup peaked at ~16 GiB activations and ~9 GiB
-      # CUDA graphs, leaving 0 blocks. Capping the prefill batch and sequence
-      # count shrinks both so the extensible cache can hold the 1M context.
-      - --max-model-len=${MAX_MODEL_LEN:-1048576}
-      - --max-num-batched-tokens=${MAX_NUM_BATCHED_TOKENS:-2048}
-      - --max-num-seqs=${MAX_NUM_SEQS:-32}
-      - --enable-prefix-caching
-      - --enable-chunked-prefill
-      - --enable-prompt-tokens-details
 
-  nemochonk-nano-95b-uncensored:
+  nemochonk-nano-95b-preview-b:
     <<: *nemochonk-engine
-    container_name: nemochonk-nano-95b-uncensored
-    labels:
-      ai.ramjet.model.repository: OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored
-      ai.ramjet.model.revision: 28870e67e910b65a31057fac5b6d11a291d1cdb6
-      ai.ramjet.runtime.repository: mistral/Mistral5-NemoChonk-Preview
-      ai.ramjet.runtime.revision: 961a33537c7d7a41c9e11303f4cc7f331a185ec7
-      ai.ramjet.runtime.local-dir-patch: pull/22
-      ai.ramjet.runtime.base-image: vllm/vllm-openai@sha256:375135fb0a923b3172e5a87f4d403cb5c15c3620a004426ab57b5807a4b6ccb0
-      ai.ramjet.runtime.precompiled-wheel-commit: 5443de9e975463966b139b7d0432f074b3f0cfc2
+    container_name: nemochonk-nano-95b-preview-b
     ports:
       - "127.0.0.1:8073:8000"
     volumes:
-      - ${NEMOCHONK_NANO_UNCENSORED_MODEL_DIR:-/prod/models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored-28870e67}:/models/model:ro
-      - ${NEMOCHONK_NANO_UNCENSORED_CACHE_DIR:-/prod/engine-cache-vllm-nemochonk-nano-uncensored}:/root/.cache
+      - ${NEMOCHONK_NANO_PREVIEW_MODEL_DIR:-/prod/models/mistralai/NemoChonk-Nano-95B-A7B-Preview-001e8a39}:/models/model:ro
+      - ${NEMOCHONK_NANO_PREVIEW_B_CACHE_DIR:-/prod/engine-cache-vllm-nemochonk-nano-preview-b}:/root/.cache
     deploy:
       resources:
         reservations:
           devices:
             - {driver: nvidia, device_ids: ["7"], capabilities: [gpu]}
-    command:
-      - /models/model
-      - --served-model-name=nemochonk-nano-95b-uncensored
-      - --host=0.0.0.0
-      - --port=8000
-      - --tensor-parallel-size=1
-      # Mistral 5 uses the Mistral-native tokenizer/config/checkpoint schema.
-      - --tokenizer-mode=mistral
-      - --config-format=mistral
-      - --load-format=mistral
-      # Built-in 3-token MTP drafter; recommended by the model release notes.
-      - --speculative-config
-      - '{"method": "mtp", "num_speculative_tokens": 3}'
-      - --reasoning-parser=mistral
-      - --tool-call-parser=mistral
-      - --enable-auto-tool-choice
-      # vLLM's extensible KV cache sizes itself from measured free memory at
-      # gpu_memory_utilization=1.0 (its default) but keeps the full warmup
-      # activation peak plus a 75% margin free. On a 95 GiB GPU the default
-      # 8192-token/256-seq warmup peaked at ~16 GiB activations and ~9 GiB
-      # CUDA graphs, leaving 0 blocks. Capping the prefill batch and sequence
-      # count shrinks both so the extensible cache can hold the 1M context.
-      - --max-model-len=${MAX_MODEL_LEN:-1048576}
-      - --max-num-batched-tokens=${MAX_NUM_BATCHED_TOKENS:-2048}
-      - --max-num-seqs=${MAX_NUM_SEQS:-32}
-      - --enable-prefix-caching
-      - --enable-chunked-prefill
-      - --enable-prompt-tokens-details

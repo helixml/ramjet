@@ -1,32 +1,26 @@
-# NemoChonk-Nano-95B-A7B TP1 pair on node06
+# NemoChonk-Nano-95B-A7B 2× TP1 pool on node06
 
-Independent Compose project for the two single-GPU NemoChonk-Nano variants on
-RTX PRO 6000 Blackwell (SM120) GPUs 6 and 7 (NUMA node 1):
+Independent Compose project for two single-GPU `nemochonk-nano-95b-preview`
+replicas on RTX PRO 6000 Blackwell (SM120) GPUs 6 and 7 (NUMA node 1):
 
 | Service | GPU | Port | Served model ID | Checkpoint |
 |---|---|---|---|---|
 | `nemochonk-nano-95b-preview` | 6 | 8072 | `nemochonk-nano-95b-preview` | `mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `001e8a39c5a0559a4da5683056bcc5547f0a2a18` |
-| `nemochonk-nano-95b-uncensored` | 7 | 8073 | `nemochonk-nano-95b-uncensored` | `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored` rev `28870e67e910b65a31057fac5b6d11a291d1cdb6` |
+| `nemochonk-nano-95b-preview-b` | 7 | 8073 | `nemochonk-nano-95b-preview` | `mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `001e8a39c5a0559a4da5683056bcc5547f0a2a18` |
 
 The other node06 GPUs are: `nemochonk-flash-422b` TP4 on GPUs 0-3
 (`deploy/nemochonk_flash_422b`) and one `glm53sm120-b` TP2 pair on GPUs 4-5.
 `glm53sm120-c`, `qwen4-sg-e0`/`e1`, and `cyber-frost-35b-a`/`b` are stopped
-(not removed) for rollback.
+(not removed) for rollback. On 2026-12-30 `nemochonk-nano-95b-uncensored` was
+dropped from the active stack and GPU 7 was reassigned to a second
+`nemochonk-nano-95b-preview` TP1 replica.
 
-## Checkpoints and the controlled variant comparison
+## Checkpoint
 
-Both checkpoints are 4-shard, ~58.9 GiB MXFP4-routed-expert checkpoints
-mounted read-only under `/prod/models`:
+Both replicas mount the same 4-shard, ~58.9 GiB MXFP4-routed-expert checkpoint
+read-only under `/prod/models`:
 
-- stock: `/prod/models/mistralai/NemoChonk-Nano-95B-A7B-Preview-001e8a39`
-- uncensored: `/prod/models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored-28870e67`
-
-Per the uncensored release notes, only 72 tensors differ (dense residual
-writers of blocks 8-35); MXFP4 routed experts, vision tower, MTP drafter, and
-router are byte-identical. The pair therefore isolates refusal/safety behavior
-and any resulting serving performance difference. The uncensored repository's
-`apply_edit.py` / `abliteration_edit.safetensors` are reproduction artifacts
-and are not mounted.
+- `/prod/models/mistralai/NemoChonk-Nano-95B-A7B-Preview-001e8a39`
 
 ## Runtime and serving contract
 
@@ -64,30 +58,30 @@ Each service runs:
   --enable-auto-tool-choice`
 - Dedicated writable caches:
   `/prod/engine-cache-vllm-nemochonk-nano-preview` and
-  `/prod/engine-cache-vllm-nemochonk-nano-uncensored`.
+  `/prod/engine-cache-vllm-nemochonk-nano-preview-b`.
 - `ipc: host`, `restart: unless-stopped`, `stop_grace_period: 120s`,
   NUMA-local cpuset `12-23,36-47`, and only GPU 6 or GPU 7. No Docker socket.
 
 The official Nano recipe uses `--load-format mistral` (Flash TP4 uses
-`runai_streamer` with distributed loading). Both variants auto-select
+`runai_streamer` with distributed loading). Both replicas auto-select
 `mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts`, take the Hopper Humming
 W4A16 routed-expert path on SM120, and default to `fp8_ds_mla` KV cache.
 
 ## Start, inspect, and operate
 
-Precreate the cache directories, then start one variant at a time so model
+Precreate the cache directories, then start one replica at a time so model
 loading does not compete for host RAM/page cache unnecessarily:
 
 ```bash
 ssh node06 'install -d -m 0755 \
   /prod/engine-cache-vllm-nemochonk-nano-preview \
-  /prod/engine-cache-vllm-nemochonk-nano-uncensored'
+  /prod/engine-cache-vllm-nemochonk-nano-preview-b'
 cd /home/luke/inference/nemochonk_nano_95b
 flock --nonblock /run/lock/ramjet-node06-deployment.lock \
   docker compose -f docker-compose.yaml up -d --no-deps nemochonk-nano-95b-preview
 # wait for readiness, then:
 flock --nonblock /run/lock/ramjet-node06-deployment.lock \
-  docker compose -f docker-compose.yaml up -d --no-deps nemochonk-nano-95b-uncensored
+  docker compose -f docker-compose.yaml up -d --no-deps nemochonk-nano-95b-preview-b
 curl -fsS http://127.0.0.1:8072/v1/models
 curl -fsS http://127.0.0.1:8073/v1/models
 ```
@@ -110,8 +104,8 @@ caches, MTP/parser/TP1/1M flags, and the Docker-socket ban.
 
 ## Rollback
 
-Stop the two Nano containers (or just one variant for a single-variant
-rollback), then start the previously stopped stacks and recreate the prior LB
-topology as described in `deploy/nemochonk_flash_422b/README.md`. Containers
-stopped on purpose remain stopped across reboots with `restart:
+Stop the two Nano containers (or just `nemochonk-nano-95b-preview-b` for a
+single-replica rollback), then start the previously stopped stacks and recreate
+the prior LB topology as described in `deploy/nemochonk_flash_422b/README.md`.
+Containers stopped on purpose remain stopped across reboots with `restart:
 unless-stopped`.

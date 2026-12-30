@@ -1,8 +1,12 @@
+import { useMemo } from "react"
 import { ArrowRight, Boxes, Cpu, Network } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { TimeChart } from "@/components/TimeChart"
 import { endpointLabel, fmtCount, fmtNum, fmtPct } from "@/lib/format"
 import { fmtTierShare, type CacheTierSummary } from "@/lib/cacheTiers"
+import { windowLabel } from "@/lib/rolling"
+import { summarizeEngineGpuUtil, type TimedRow } from "@/lib/topologyGpu"
 import type { GpuSample, Sample, ServingTopologyEngine } from "@/lib/api"
 
 function engineLetter(index: number): string {
@@ -18,13 +22,29 @@ export function ServingTopology({
   topology,
   latest,
   gpus,
+  gpuRows = [],
+  rangeSeconds = 3600,
   engineCacheTiers,
 }: {
   topology: ServingTopologyEngine[]
   latest: Sample | null
   gpus: GpuSample[]
+  gpuRows?: TimedRow[]
+  rangeSeconds?: number
   engineCacheTiers?: Map<string, CacheTierSummary>
 }) {
+  const gpuUtilByEngine = useMemo(
+    () =>
+      new Map(
+        topology.map((engine) => [
+          `${engine.upstream}-${engine.endpoint}`,
+          summarizeEngineGpuUtil(engine.gpus, gpuRows, gpus),
+        ]),
+      ),
+    [topology, gpuRows, gpus],
+  )
+  const rangeLabel = windowLabel(rangeSeconds * 1000)
+
   return (
     <Card>
       <CardHeader>
@@ -32,7 +52,7 @@ export function ServingTopology({
           <div>
             <CardTitle>Live serving topology</CardTitle>
             <CardDescription>
-              Model ownership and tensor-parallel GPU groups configured on this Ramjet instance.
+              Model ownership, tensor-parallel GPU groups, and {rangeLabel} GPU utilization configured on this Ramjet instance.
             </CardDescription>
           </div>
           <Badge variant="outline">
@@ -61,14 +81,16 @@ export function ServingTopology({
             </div>
             <div className="grid min-w-0 gap-3 lg:grid-cols-2">
               {topology.map((engine) => {
+                const engineKey = `${engine.upstream}-${engine.endpoint}`
                 const serving = latest?.serving?.upstreams?.[engine.upstream]
                 const metrics = latest?.engines?.[engine.upstream]
                 const tiers = engineCacheTiers?.get(engine.endpoint)
+                const gpuUtil = gpuUtilByEngine.get(engineKey)
                 const status = healthLabel(serving?.up)
                 const color = `var(--chart-${(engine.upstream % 5) + 2})`
                 return (
                   <div
-                    key={`${engine.upstream}-${engine.endpoint}`}
+                    key={engineKey}
                     className="min-w-0 rounded-xl border border-border bg-card p-4"
                     style={{ borderTopColor: color, borderTopWidth: 2 }}
                   >
@@ -101,17 +123,79 @@ export function ServingTopology({
                     <div className="mt-4 flex flex-wrap gap-1.5">
                       {engine.gpus.length ? engine.gpus.map((index) => {
                         const gpu = gpus.find((sample) => sample.index === index)
+                        const rangeAvg = gpuUtil?.perGpuAvg.get(index)
                         return (
-                          <span key={index} className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-1 text-[11px]">
+                          <span
+                            key={index}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-1 text-[11px] tabular-nums"
+                            title={
+                              rangeAvg != null
+                                ? `GPU ${index}: ${fmtPct(gpu?.util_pct)} now · ${fmtPct(rangeAvg)} avg (${rangeLabel})`
+                                : `GPU ${index}: ${fmtPct(gpu?.util_pct)} now`
+                            }
+                          >
                             <Cpu className="size-3" style={{ color }} />
                             GPU {index}
                             <span className="text-muted-foreground">{fmtPct(gpu?.util_pct)}</span>
+                            {rangeAvg != null ? (
+                              <span className="text-faint-foreground text-[10px]">
+                                ({fmtPct(rangeAvg)} avg)
+                              </span>
+                            ) : null}
                           </span>
                         )
                       }) : (
                         <span className="text-xs text-muted-foreground">GPU ownership is not declared.</span>
                       )}
                     </div>
+
+                    {engine.gpus.length > 0 && gpuUtil ? (
+                      <div className="mt-3 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2">
+                        <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2 text-[11px]">
+                          <span className="text-muted-foreground">
+                            GPU utilization <span className="text-faint-foreground">· {rangeLabel}</span>
+                          </span>
+                          <span className="font-mono tabular-nums text-muted-foreground">
+                            avg{" "}
+                            <span className="font-semibold text-foreground">
+                              {fmtPct(gpuUtil.avgPct)}
+                            </span>
+                            {" · "}peak {fmtPct(gpuUtil.peakPct)}
+                            {" · "}now {fmtPct(gpuUtil.currentPct)}
+                          </span>
+                        </div>
+                        {gpuUtil.hasHistory ? (
+                          <TimeChart
+                            data={gpuUtil.series}
+                            rangeSeconds={rangeSeconds}
+                            format={(v) => fmtPct(v)}
+                            domain={[0, 100]}
+                            height={96}
+                            series={[
+                              {
+                                key: "util",
+                                label: engine.gpus.length > 1 ? "SM busy (avg)" : `GPU ${engine.gpus[0]}`,
+                                color,
+                              },
+                            ]}
+                            band={
+                              engine.gpus.length > 1
+                                ? {
+                                    lowKey: "util_min",
+                                    highKey: "util_max",
+                                    label: "GPU min–max",
+                                    color,
+                                  }
+                                : undefined
+                            }
+                          />
+                        ) : (
+                          <div className="py-3 text-center text-[11px] text-faint-foreground">
+                            No GPU utilization history in this range.
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
 
                     <div className="mt-4 grid grid-cols-3 gap-2 border-t border-border pt-3">
                       <div>

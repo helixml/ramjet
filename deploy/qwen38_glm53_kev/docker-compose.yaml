@@ -43,16 +43,16 @@ services:
       - nemochonk-nano-engine
       - kev-engine
     environment:
-      # 2026-12-29 NemoChonk reshaping: one stock GLM-5.3-Flash TP2 pair on
+      # 2026-12-30 NemoChonk reshaping: one stock GLM-5.3-Flash TP2 pair on
       # GPUs 4-5 (glm53sm120-b), Blackfrost NemoChonk-Flash-422B-A24B-Derisked
-      # TP4 on GPUs 0-3, and two NemoChonk-Nano-95B-A7B TP1 replicas on GPUs 6
-      # and 7 (preview + uncensored). The previous Mistral Flash-422B Preview
-      # checkpoint remains on node06 for HW-FLASH-01 rollback/comparison.
-      # glm53sm120-c/d/e, qwen4-sg-e0/e1 and cyber-frost-35b-a/b remain
-      # stopped (not removed) for rollback;
+      # TP4 on GPUs 0-3, and two NemoChonk-Nano-95B-A7B-Preview TP1 replicas
+      # on GPUs 6 and 7 (nemochonk-nano-95b-preview + -b; uncensored dropped).
+      # The previous Mistral Flash-422B Preview checkpoint remains on node06
+      # for HW-FLASH-01 rollback/comparison. glm53sm120-c/d/e, qwen4-sg-e0/e1
+      # and cyber-frost-35b-a/b remain stopped (not removed) for rollback;
       # glm-5.3-flash-uncensored stays aliased to glm-5.3-flash.
-      RJ_UPSTREAM: http://glm53sm120-b:8000,http://nemochonk-flash-422b:8000,http://nemochonk-nano-95b-preview:8000,http://nemochonk-nano-95b-uncensored:8000
-      RJ_UPSTREAM_MODELS: glm-5.3-flash,nemochonk-flash-422b-derisked,nemochonk-nano-95b-preview,nemochonk-nano-95b-uncensored
+      RJ_UPSTREAM: http://glm53sm120-b:8000,http://nemochonk-flash-422b:8000,http://nemochonk-nano-95b-preview:8000,http://nemochonk-nano-95b-preview-b:8000
+      RJ_UPSTREAM_MODELS: glm-5.3-flash,nemochonk-flash-422b-derisked,nemochonk-nano-95b-preview,nemochonk-nano-95b-preview
       RJ_UPSTREAM_APIS: openai,openai,openai,openai
       RJ_MODEL_ALIASES: glm-5.3-flash-uncensored=glm-5.3-flash
       RJ_UPSTREAM_TOKEN: ${VLLM_API_KEY:?set VLLM_API_KEY in protected mode-0600 .env}
