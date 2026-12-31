@@ -13591,3 +13591,39 @@ LB & client wiring:
 ### Verdict & rollback
 **Promoted Stage 3B** to both `nemochonk-nano-95b-preview` (GPU 6) and `nemochonk-nano-95b-preview-b` (GPU 7) via zero-downtime rolling cutover, updated `RJ_ROUTE_KV_CAPACITY_TOKENS` / `RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS` to `5186681` and `RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS` to `18500` for Nano in `deploy/qwen38_glm53_kev/docker-compose.yaml`, and synced `helixml/infra`.
 Rollback: restore `deploy/nemochonk_nano_95b/docker-compose.yaml.bak-pre-2x-preview-20261230` (image `sha256:3f48d3d2...`, preserved v1 caches) and `deploy/qwen38_glm53_kev/docker-compose.yaml.bak-pre-nano-opt-20261230` under `/run/lock/ramjet-node06-deployment.lock`.
+
+## 2026-12-30 — NemoChonk-Flash-422B SM120 v2 + online NVFP4/MXFP4 + PCIe P2P all-reduce (TP4 GPUs 0–3, promoted)
+
+### Hypothesis & setup
+- **Goal**: optimize `nemochonk-flash-422b` (`Blackfrost-Research/NemoChonk-Flash-422B-A24B-Derisked`, rev `8ab2dd94`, TP4 on RTX PRO 6000 GPUs 0–3, `:8071`, 1M context) using the shared SM120 v2 image (`ramjet/nemochonk-vllm:sm120-07d5c5cc`, `sha256:92768bf6...`), online NVFP4/MXFP4 targets for Flash's BF16 dense linears, and direct PCIe Gen5 P2P NCCL all-reduce, while maintaining `6/6` correctness, `10/10` quality parity, and multi-depth 255K needle recall.
+- **Harness**: `bench/nemochonk_bench.py` + `flash422b_stress.py` / `flash422b_250k.py` wrapped in `bench/node06_gpu_guard.py` (46°C cool-start / 50°C intake abort). Raw JSON results and thermal journals stored under `/home/luke/inference/nemochonk_flash_422b/.experiments/20261230-flash422b-*` on node06. Note: Flash-422B is the sole replica on node06; periodic LB health checks caused 0 generated-token drift (`reconciled_gen_tokens=True` on every cell).
+- **TP4 engineering findings**:
+  1. `draft_vocab_file` is TP1-only (`lm_head.tp_size == 1`), and `draft_lm_head_quantization="nvfp4"` hits an upstream TP>1 bug in `online/lm_head.py:429` (`AssertionError: attr['shape']=(65536, 704), tensor.shape=[262144, 704]`). Omitting both lets MTP share the NVFP4-quantized target `lm_head` directly with zero extra VRAM.
+  2. SM120 Humming W4A8 MoE uses layerwise weight preparation: `runai_streamer` with `distributed: true` buffered out-of-order GPU tensors across all 13 shards and OOMed 96 GB cards at 72% load; `distributed: false` buffered ~18 GiB/rank on CPU and OOMed the 125 GiB host (other services stayed up cleanly); `--safetensors-load-strategy=eager` reads full 19 GB shards per rank (`4 × 38 GB`). Lazy `--load-format=mistral` loads all 13 shards in ~9.5 min with flat GPU and host memory.
+  3. On `node06`, GPUs 0–3 meet at the PCIe host bridge (`nvidia-smi topo: NODE`), above NCCL's default P2P level, staging all ~104 TP4 all-reduces/pass through host `/dev/shm`. Adding `NCCL_P2P_LEVEL=SYS` + `NCCL_CUMEM_ENABLE=1` (bit-identical) nearly doubled cold prefill and jumped c8/c16 decode by +22–31%.
+
+### Before → after ladder (4× RTX PRO 6000 GPUs 0–3 TP4, 1M context)
+
+| Metric | Stage 0: Baseline (`3f48d3d2`, `2048/32`) | Stage 1: Lossless SM120 v2 (`5888/64`) | Stage 2: + Online NVFP4/MXFP4 (`8192/64`) | Stage 3 (promoted): + `NCCL_P2P_LEVEL=SYS`, `NCCL_CUMEM_ENABLE=1` | Delta (Stage 0 → 3) |
+|---|---:|---:|---:|---:|---:|
+| Correctness / Quality | 6/6 · 10/10 | 6/6 · 10/10 | 6/6 · 10/10 | **6/6 · 10/10 (100%)** | parity |
+| Model VRAM / 1M KV pool | 63.70 GiB / 2,869,386 | 63.70 GiB / 2,713,215 | 59.96 GiB / 3,126,967 | **59.96 GiB / 3,109,727 (2.97× 1M)** | −3.74 GiB/GPU, +240K KV |
+| CUDA graphs / warmup init | ~9.7 GiB / — | 2.30 GiB / 99.1 s | 2.30 GiB / 47.3 s | **2.30 GiB / 43.3 s (10 s capture)** | compact 17 graphs |
+| **c1 decode** (512 out, stream med) | 136.78 tok/s (`20.52 ms`) | 153.85 (`16.69 ms`) | 198.07 (`13.02 ms`) | **205.99 tok/s (`11.92 ms/step`)** | **+50.6% (1.51×) / −41.9% step** |
+| **c1 TTFT p50** | 357.1 ms | 75.1 ms | 73.5 ms | **67.3 ms** | **−81.2% (5.3×)** |
+| **c4 agg / stream / TTFT** (256 out) | 279.0 / 114.7 / 1,097 ms | 424.5 / 120.6 / 201 ms | 484.8 / 147.4 / 204 ms | **534.6 / 158.6 / 164.6 ms** | **+91.6% (1.92×) / 6.7× TTFT** |
+| **c8 agg / stream / TTFT** (256 out) | 377.0 / 83.6 / 2,059 ms | 674.7 / 91.9 / 245 ms | 663.2 / 97.8 / 296 ms | **866.2 / 124.4 / 238.4 ms** | **+129.8% (2.30×) / 8.6× TTFT** |
+| **c16 agg / stream / TTFT** (256 out) | 484.4 / 65.2 / 3,896 ms | 995.3 / 70.6 / 397 ms | 999.6 / 71.3 / 382 ms | **1,216.5 / 89.2 / 237.1 ms** | **+151.1% (2.51×) / 16.4× TTFT** |
+| **Cold prefill ~3K** | 959.3 ms (2,929 tok/s) | 697.6 ms (4,028 tok/s) | 661.6 ms (4,419 tok/s) | **386.5 ms (7,589 tok/s)** | **+159.1% (2.59×)** |
+| **Cold prefill ~30K** | 7,006.4 ms (4,203 tok/s) | 6,528.0 ms (4,542 tok/s) | 6,384.9 ms (4,644 tok/s) | **3,516.6 ms (8,699 tok/s)** | **+107.0% (2.07×)** |
+| **Cold prefill ~123K** | 28,751.8 ms (4,132 tok/s) | 28,244.5 ms (4,350 tok/s) | 25,781.2 ms (4,608 tok/s) | **14,279.6 ms (8,605 tok/s)** | **+108.2% (2.08×)** |
+| **Preemptions / Thermal guard** | 0 / passed (29°C in) | 0 / passed (30°C in) | 0 / passed (29°C in) | **0 / passed (31°C in)** | clean |
+
+### Additional Stage 3 stress & long-context gates (GPUs 0–3)
+- **Shared-prefix c32 (256 out)**: `32/32` OK, **1,579.18 tok/s** aggregate (**66.22 tok/s** per stream), TTFT p50 **1,124.6 ms** / p95 **1,143.4 ms**, **77.58%** native prefix cache hit, MTP **2.412**, `0` preemptions.
+- **105K 3-depth needle recall + warm turn-2**: **3/3** exact codes recalled (`finish_reason=stop`), cold prefill **12.09 s** (**8,700 tok/s**), warm turn-2 TTFT **153.5 ms** (**99.77%** cached, **78.8× faster**).
+- **255K (`254,934` tok) 3-depth needle recall + warm turn-2**: **3/3** exact codes recalled (`finish_reason=stop`), cold prefill **30.52 s** (**8,352 tok/s**), warm turn-2 TTFT **318.7 ms** (**99.82%** cached, **95.8× faster**).
+
+### Verdict & rollback
+**Promoted Stage 3** on `node06` (`nemochonk-flash-422b`), updated `RJ_ROUTE_KV_CAPACITY_TOKENS` / `RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS` to `3109727` and `RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS` to `8600` for Flash in `deploy/qwen38_glm53_kev/docker-compose.yaml`, documented the combined Nano + Flash recipe in `docs/nemochonk_sm120_recipe.md`, and synced `helixml/infra`.
+Rollback: restore `/home/luke/inference/nemochonk_flash_422b/docker-compose.yaml.bak-pre-sm120v2-20261230` (image `sha256:3f48d3d2...`, preserved v1 cache) under `/run/lock/ramjet-node06-deployment.lock`.
