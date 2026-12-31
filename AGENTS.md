@@ -1100,9 +1100,33 @@ All benches are in `bench/` and mirrored to
 
 ```bash
 ssh node06
-# The Caddyfile references {$BUNKER_API_KEY}; the literal lives in its env file.
-export BENCH_TOKEN=$(grep -m1 '^BUNKER_API_KEY=' /etc/caddy/node06.env | cut -d= -f2- | tr -d '"'"'")
+export BENCH_TOKEN=$(cat /root/.ramjet-bench-token)
 ```
+
+The live LB runs `RJ_API_TOKENS_MODE=on`, so ramjet checks every bearer and
+accepts only the master token or a minted `rjk_*` token. Caddy's
+`BUNKER_API_KEY` (`/etc/caddy/node06.env`) is rejected with `401` on both the
+public route and `127.0.0.1:8006`; do not use it. `/root/.ramjet-bench-token`
+holds the mode-0600 `node06-bench` minted token, so bench traffic is
+attributed to its own row in the dashboard's Usage tab. If the file is
+missing, mint a replacement (the secret is shown only once, so it goes
+straight into the file):
+
+```bash
+ui=$(docker inspect ds4-loadbalancer --format '{{range .Config.Env}}{{println .}}{{end}}' \
+  | sed -n 's/^RJ_UI_AUTH_TOKEN=//p')
+(umask 077; curl -s -X POST -H "Authorization: Bearer $ui" \
+  -H 'content-type: application/json' \
+  -d '{"name":"node06-bench","expires_at_ms":null}' \
+  http://127.0.0.1:8007/api/tokens \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["secret"])' \
+  > /root/.ramjet-bench-token)
+```
+
+The LB image has no `printenv`, so read container environment with
+`docker inspect`, not `docker exec`. Scripts that need capture authority
+(the shadow-soak and recovery gates) read the master token from the
+deployment `.env` themselves; a minted token can never acquire it.
 
 ## Fast iteration rules
 
