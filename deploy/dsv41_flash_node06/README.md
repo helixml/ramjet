@@ -12,11 +12,11 @@ custom Rust/CUDA SM120 runtime from
   MTP drafter).
 - **17,591,808 GDDR7 KV token capacity** + `128 GiB` persistent L3 NVMe
   `kvpark` prefix cache (`/var/lib/kvpark-sage` on `ext4`, `SAGE_KVPARK_ODIRECT=1`).
-- **NVMe-backed + 32 GiB unified host-RAM Engram tier**:
+- **NVMe-backed + 48 GiB unified host-RAM Engram tier**:
   - `189.13 GiB` host Engram tables packed into a 4 KiB-interleaved NVMe pack
     (`/var/lib/engram-nvme/engram_v1.pack` on `ext4` `/dev/md0`,
     `SAGE_ENGRAM_ODIRECT=1` with `io_uring` `ReadFixed`).
-  - Bounded `32 GiB` unified cross-layer `MADV_NOHUGEPAGE` RAM cache (`122.7M`
+  - Bounded `48 GiB` unified cross-layer `MADV_NOHUGEPAGE` RAM cache (`122.7M`
     rows), deadlock-free 3-phase singleflight, speculative prefill/DSpark
     prefetch, last-512-token prompt-tail protection, and streaming
     `engram_hot.warm` hot-set snapshots.

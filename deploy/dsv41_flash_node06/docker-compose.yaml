@@ -47,7 +47,7 @@ x-dsv41-engine: &dsv41-engine
     SAGE_ENGRAM_NVME_PACK: /engram/engram_v1.pack
     SAGE_ENGRAM_WARM_SNAPSHOT: /engram/engram_hot.warm
     SAGE_ENGRAM_ODIRECT: "1"
-    SAGE_ENGRAM_CACHE_GIB: "32"
+    SAGE_ENGRAM_CACHE_GIB: "48"
     SAGE_ENGRAM_STATS: "1"
     SAGE_STEP_PROFILE: "1"
     SAGE_KVPARK_ODIRECT: "1"
