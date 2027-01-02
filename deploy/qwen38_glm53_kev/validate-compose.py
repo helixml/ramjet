@@ -87,15 +87,16 @@ def validate(document: dict) -> None:
         fail("Ramjet image must be an immutable tag@sha256 reference")
     environment = lb.get("environment", {})
     expected = {
-        "RJ_UPSTREAM": "http://glm53sm120-b:8000,http://nemochonk-flash-422b:8000,"
+        "RJ_UPSTREAM": "http://glm53sm120-b:8000,http://dsv41-flash-nvme:8020,"
         "http://nemochonk-nano-95b-preview:8000,http://nemochonk-nano-95b-preview-b:8000",
-        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,nemochonk-flash-422b-derisked,"
+        "RJ_UPSTREAM_MODELS": "glm-5.3-flash,deepseek-v4.1-flash,"
         "nemochonk-nano-95b-preview,nemochonk-nano-95b-preview",
         "RJ_UPSTREAM_APIS": "openai,openai,openai,openai",
-        "RJ_MODEL_ALIASES": "glm-5.3-flash-uncensored=glm-5.3-flash",
+        "RJ_MODEL_ALIASES": "glm-5.3-flash-uncensored=glm-5.3-flash,"
+        "deepseek-v4.1-flash-1214=deepseek-v4.1-flash",
         "RJ_ROUTE_AFFINITY_BASIS": "relative",
         "RJ_ROUTE_POLICY": "sticky_until_saturated",
-        "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS": "12000,8600,18500,18500",
+        "RJ_ROUTE_SATURATION_PEAK_PREFILL_TPS": "12000,20000,18500,18500",
         "RJ_ROUTE_SATURATION_MAX_TTFT_PENALTY_MS": "1000",
         "RJ_ROUTE_SATURATION_AFFINITY_THRESHOLD": "0.35",
         "RJ_ROUTE_SATURATION_BOTTLENECK": "prefill",
@@ -104,8 +105,8 @@ def validate(document: dict) -> None:
         "RJ_ROUTE_ADAPTIVE_COST_MODE": "enforce",
         "RJ_ROUTE_AFFINITY_HORIZON_MODE": "enforce",
         "RJ_ROUTE_AFFINITY_HORIZON_SOURCE": "fill",
-        "RJ_ROUTE_KV_CAPACITY_TOKENS": "500000,3109727,5186681,5186681",
-        "RJ_ROUTE_KV_L3_CAPACITY_TOKENS": "4000000,-,-,-",
+        "RJ_ROUTE_KV_CAPACITY_TOKENS": "500000,17591808,5186681,5186681",
+        "RJ_ROUTE_KV_L3_CAPACITY_TOKENS": "4000000,16000000,-,-",
         "RJ_ROUTE_L3_AFFINITY_WEIGHT": "0.5",
         "RJ_UPSTREAM_WARMUP_RAMP_SECONDS": "60",
         "RJ_UPSTREAM_RANK_PROBE": "all",
@@ -162,11 +163,18 @@ def validate(document: dict) -> None:
         fail("Ramjet GPU access must be exactly the nvidia utility capability")
     if set(lb.get("networks", {})) != {
         "glm-engine",
+        "dsv41-flash-engine",
         "nemochonk-flash-engine",
         "nemochonk-nano-engine",
         "kev-engine",
     }:
         fail("Ramjet external network set drift")
+    dsv41_network = document.get("networks", {}).get("dsv41-flash-engine", {})
+    if (
+        dsv41_network.get("external") is not True
+        or dsv41_network.get("name") != "dsv41_flash_node06_default"
+    ):
+        fail("DeepSeek-V4.1 Flash network must be the fixed external dsv41_flash_node06_default network")
     flash_network = document.get("networks", {}).get("nemochonk-flash-engine", {})
     if (
         flash_network.get("external") is not True

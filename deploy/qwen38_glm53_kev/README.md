@@ -7,7 +7,7 @@ fronts **four** engines, one per row:
 | Order | Upstream | Project / service | GPUs | Loopback API | Served model ID |
 |---|---|---|---|---|---|
 | 0 | `glm53sm120-b` | `glm53_flash_sm120` | 4-5 | `:8062` | `glm-5.3-flash` (alias `glm-5.3-flash-uncensored`) |
-| 1 | `nemochonk-flash-422b` | `nemochonk_flash_422b` | 0-3 | `:8071` | `nemochonk-flash-422b-derisked` |
+| 1 | `dsv41-flash-nvme` | `dsv41_flash_node06` | 0-3 | `:8020` | `deepseek-v4.1-flash` (alias `deepseek-v4.1-flash-1214`) |
 | 2 | `nemochonk-nano-95b-preview` | `nemochonk_nano_95b` | 6 | `:8072` | `nemochonk-nano-95b-preview` |
 | 3 | `nemochonk-nano-95b-preview-b` | `nemochonk_nano_95b` | 7 | `:8073` | `nemochonk-nano-95b-preview` |
 
@@ -25,11 +25,11 @@ moved off a replica whose modelled long residents would overflow its KV pool.
 | Upstream | GPU KV capacity tokens | L3 NVMe capacity tokens |
 |---|---|---|
 | `glm53sm120-b` | 500,000 | 4,000,000 (150G HiCache) |
-| `nemochonk-flash-422b` | 2,869,893 | none |
+| `dsv41-flash-nvme` | 17,591,808 | 16,000,000 (128G kvpark) |
 | `nemochonk-nano-95b-preview` | 5,186,681 | none |
 | `nemochonk-nano-95b-preview-b` | 5,186,681 | none |
 
-Calibrated saturation prefill rates are `12000,24000,18500,18500` tok/s, using
+Calibrated saturation prefill rates are `12000,20000,18500,18500` tok/s, using
 `RJ_ROUTE_POLICY=sticky_until_saturated` (`max_ttft_penalty_ms=1000`,
 `affinity_threshold=0.35`) and `RJ_ROUTE_ADAPTIVE_COST_MODE=enforce`.
 `RJ_CACHE_ISOLATION=principal` with injected `cache_salt` isolates minted
