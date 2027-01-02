@@ -21,13 +21,13 @@
 name: dsv41_flash_node06
 
 x-dsv41-engine: &dsv41-engine
-  image: ${DSV41_IMAGE:-sha256:970d636e27a7b0fbfbb3f373bbb5115823bef9a0b70c6293702deefb0dfd8b88}
+  image: ${DSV41_IMAGE:-sha256:d8b8a35afcc012410084e5317f55f38cb59273cd0af7e23a02e47509b776acd8}
   pull_policy: never
   labels:
     ai.ramjet.model.repository: deepseek-ai/DeepSeek-V4.1-Flash-1214
     ai.ramjet.runtime.repository: helixml/deepseek-v4.1-flash-1214-rust-blackwell
-    ai.ramjet.runtime.revision: 5be6b23484e162c6490cc664f32717a88909610a
-    ai.ramjet.runtime.pr: pull/2
+    ai.ramjet.runtime.revision: 7f481ffca354772713e2d4ed6d76b01d8d2c9807
+    ai.ramjet.runtime.pr: pull/3
     ai.ramjet.runtime.base-image: nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:7fada70c5ed1b85cb3c15b53f51300fdacff1c31466a20e4f2b29ad952fd63a2
   entrypoint: ["sh", "-c"]
   working_dir: /app
@@ -48,6 +48,7 @@ x-dsv41-engine: &dsv41-engine
     SAGE_ENGRAM_WARM_SNAPSHOT: /engram/engram_hot.warm
     SAGE_ENGRAM_ODIRECT: "1"
     SAGE_ENGRAM_CACHE_GIB: "32"
+    SAGE_ENGRAM_Q4_MODE: tiered
     SAGE_ENGRAM_STATS: "1"
     SAGE_STEP_PROFILE: "1"
     SAGE_KVPARK_ODIRECT: "1"
