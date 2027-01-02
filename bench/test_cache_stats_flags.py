@@ -31,6 +31,7 @@ DEPLOY = ROOT / "deploy"
 VLLM_FLAG = "--enable-prompt-tokens-details"
 SGLANG_FLAG = "--enable-cache-report"
 KEV_CACHE_SETTING = "KEV_PREFIX_CACHE"
+DS_SERVE_CMD = "ds serve"
 
 # Deployments that serve a model, and the engine whose flag spelling applies.
 # Adding a GPU deployment without registering it here fails
@@ -55,6 +56,7 @@ DEPLOYMENTS = {
     "zero_cool_mini": "sglang",
     "nemochonk_flash_422b": "vllm",
     "nemochonk_nano_95b": "vllm",
+    "dsv41_flash_node06": "ds-serve",
     # qwen38_glm53_kev owns only Ramjet since Kev-small was removed on
     # 2026-10-07; its engine stacks are registered separately above.
 }
@@ -64,11 +66,14 @@ EXPECTED_MARKER = {
     "sglang": SGLANG_FLAG,
     # Kev publishes its native prefix-cache hit/miss counters from /v1/models.
     "kev": KEV_CACHE_SETTING,
+    # Native Rust ds-engine always emits prompt_tokens_details.cached_tokens.
+    "ds-serve": DS_SERVE_CMD,
 }
 WRONG_MARKERS = {
     "vllm": (SGLANG_FLAG,),
     "sglang": (VLLM_FLAG,),
     "kev": (VLLM_FLAG, SGLANG_FLAG),
+    "ds-serve": (VLLM_FLAG, SGLANG_FLAG),
 }
 
 # Suffixes that can carry serving arguments. ``.json`` covers pinned runtime
