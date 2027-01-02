@@ -216,8 +216,19 @@ impl CaptureMetrics {
 pub struct TrafficCapture {
     settings: Settings,
     tx: Option<mpsc::Sender<PendingCapture>>,
+    writer: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
     sample_seq: AtomicU64,
     metrics: CaptureMetrics,
+}
+
+impl Drop for TrafficCapture {
+    fn drop(&mut self) {
+        // Close the channel first so the background writer drains remaining items and exits.
+        drop(self.tx.take());
+        if let Some(handle) = self.writer.get_mut().take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl TrafficCapture {
@@ -231,6 +242,7 @@ impl TrafficCapture {
         Self {
             settings: Settings::default(),
             tx: None,
+            writer: parking_lot::Mutex::new(None),
             sample_seq: AtomicU64::new(0),
             metrics: CaptureMetrics::new(None).expect("unregistered capture metrics"),
         }
@@ -252,6 +264,7 @@ impl TrafficCapture {
             return Ok(Self {
                 settings,
                 tx: None,
+                writer: parking_lot::Mutex::new(None),
                 sample_seq: AtomicU64::new(0),
                 metrics,
             });
@@ -263,7 +276,7 @@ impl TrafficCapture {
         let writer_dir = dir;
         let max_bytes_per_day = settings.max_bytes_per_day;
         let writer_metrics = metrics.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("ramjet-capture".to_owned())
             .spawn(move || {
                 run_writer_loop(rx, &writer_dir, max_bytes_per_day, &writer_metrics);
@@ -281,6 +294,7 @@ impl TrafficCapture {
         Ok(Self {
             settings,
             tx: Some(tx),
+            writer: parking_lot::Mutex::new(Some(handle)),
             sample_seq: AtomicU64::new(0),
             metrics,
         })
@@ -1365,7 +1379,6 @@ mod tests {
         capture.finish_request(collector, Some("req-1".to_owned()), 0, &usage);
         // Drop capture to flush & join background writer cleanly.
         drop(capture);
-        std::thread::sleep(std::time::Duration::from_millis(50));
 
         let day = utc_day_string(unix_ms());
         let file_path = dir.join(format!("capture-{day}.jsonl"));
@@ -1411,7 +1424,6 @@ mod tests {
             capture.finish_request(collector, Some(format!("req-{idx}")), 0, &usage);
         }
         drop(capture);
-        std::thread::sleep(std::time::Duration::from_millis(50));
 
         let day = utc_day_string(unix_ms());
         let file_path = dir.join(format!("capture-{day}.jsonl"));
