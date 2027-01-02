@@ -14,12 +14,12 @@ ROOT = pathlib.Path(__file__).resolve().parent
 COMPOSE = ROOT / "docker-compose.yaml"
 EXPECTED_IMAGE = (
     "sha256:"
-    "811b0e8708cf2f63773ba7b9bb9496dc3f26cabc3573ca9caa6fcd9b4ef1af62"
+    "970d636e27a7b0fbfbb3f373bbb5115823bef9a0b70c6293702deefb0dfd8b88"
 )
 SHA256_IMAGE_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 EXPECTED_MODEL_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 EXPECTED_RUNTIME_REPO = "helixml/deepseek-v4.1-flash-1214-rust-blackwell"
-EXPECTED_RUNTIME_REV = "5a6453f5e912758e0e7018ecba8624b72fab7a6e"
+EXPECTED_RUNTIME_REV = "5be6b23484e162c6490cc664f32717a88909610a"
 EXPECTED_BASE_IMAGE = (
     "nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:"
     "7fada70c5ed1b85cb3c15b53f51300fdacff1c31466a20e4f2b29ad952fd63a2"
@@ -80,7 +80,7 @@ def validate(config: dict) -> None:
         "ai.ramjet.model.repository": EXPECTED_MODEL_REPO,
         "ai.ramjet.runtime.repository": EXPECTED_RUNTIME_REPO,
         "ai.ramjet.runtime.revision": EXPECTED_RUNTIME_REV,
-        "ai.ramjet.runtime.pr": "pull/1",
+        "ai.ramjet.runtime.pr": "pull/2",
         "ai.ramjet.runtime.base-image": EXPECTED_BASE_IMAGE,
     }
     for key, value in expected_labels.items():

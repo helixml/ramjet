@@ -21,13 +21,13 @@
 name: dsv41_flash_node06
 
 x-dsv41-engine: &dsv41-engine
-  image: sha256:811b0e8708cf2f63773ba7b9bb9496dc3f26cabc3573ca9caa6fcd9b4ef1af62
+  image: ${DSV41_IMAGE:-sha256:970d636e27a7b0fbfbb3f373bbb5115823bef9a0b70c6293702deefb0dfd8b88}
   pull_policy: never
   labels:
     ai.ramjet.model.repository: deepseek-ai/DeepSeek-V4.1-Flash-1214
     ai.ramjet.runtime.repository: helixml/deepseek-v4.1-flash-1214-rust-blackwell
-    ai.ramjet.runtime.revision: 5a6453f5e912758e0e7018ecba8624b72fab7a6e
-    ai.ramjet.runtime.pr: pull/1
+    ai.ramjet.runtime.revision: 5be6b23484e162c6490cc664f32717a88909610a
+    ai.ramjet.runtime.pr: pull/2
     ai.ramjet.runtime.base-image: nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:7fada70c5ed1b85cb3c15b53f51300fdacff1c31466a20e4f2b29ad952fd63a2
   entrypoint: ["sh", "-c"]
   working_dir: /app
@@ -51,6 +51,9 @@ x-dsv41-engine: &dsv41-engine
     SAGE_ENGRAM_STATS: "1"
     SAGE_STEP_PROFILE: "1"
     SAGE_KVPARK_ODIRECT: "1"
+    SAGE_VRAM_RESERVE_MIB: "6144"
+    SAGE_DP_C1_WARMUP: "0"
+    SAGE_DSPARK_MODEL_DIR: /models/dspark-t3
   command:
     - >-
       mkdir -p /app/models &&
@@ -67,6 +70,7 @@ services:
       - ${DSV41_MODEL_DIR:-/prod/models/deepseek-ai/DeepSeek-V4.1-Flash-1214}:/checkpoints/deepseek-4.1-flash-1214:ro
       - ${DSV41_ENGRAM_DIR:-/var/lib/engram-nvme}:/engram
       - ${DSV41_KVPARK_DIR:-/var/lib/kvpark-sage}:/var/lib/kvpark-sage
+      - /prod/models/dsv41-dspark-t3-20270102:/models/dspark-t3:ro
     deploy:
       resources:
         reservations:
