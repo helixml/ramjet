@@ -21,7 +21,7 @@
 name: dsv41_flash_node06
 
 x-dsv41-engine: &dsv41-engine
-  image: ${DSV41_IMAGE:-sha256:d8b8a35afcc012410084e5317f55f38cb59273cd0af7e23a02e47509b776acd8}
+  image: ${DSV41_IMAGE:-sha256:f8f84c117b7e5d760c5ea259ba9f67287dc677601b36dc3780f15f5990f04408}
   pull_policy: never
   labels:
     ai.ramjet.model.repository: deepseek-ai/DeepSeek-V4.1-Flash-1214

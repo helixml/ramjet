@@ -14,7 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 COMPOSE = ROOT / "docker-compose.yaml"
 EXPECTED_IMAGE = (
     "sha256:"
-    "d8b8a35afcc012410084e5317f55f38cb59273cd0af7e23a02e47509b776acd8"
+    "f8f84c117b7e5d760c5ea259ba9f67287dc677601b36dc3780f15f5990f04408"
 )
 SHA256_IMAGE_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 EXPECTED_MODEL_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
