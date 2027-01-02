@@ -26,8 +26,8 @@ x-dsv41-engine: &dsv41-engine
   labels:
     ai.ramjet.model.repository: deepseek-ai/DeepSeek-V4.1-Flash-1214
     ai.ramjet.runtime.repository: helixml/deepseek-v4.1-flash-1214-rust-blackwell
-    ai.ramjet.runtime.revision: 7f481ffca354772713e2d4ed6d76b01d8d2c9807
-    ai.ramjet.runtime.pr: pull/3
+    ai.ramjet.runtime.revision: 35b58feb7e87cd19d67a0828a8cf324bfe90e19e
+    ai.ramjet.runtime.pr: pull/6
     ai.ramjet.runtime.base-image: nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:7fada70c5ed1b85cb3c15b53f51300fdacff1c31466a20e4f2b29ad952fd63a2
   entrypoint: ["sh", "-c"]
   working_dir: /app
