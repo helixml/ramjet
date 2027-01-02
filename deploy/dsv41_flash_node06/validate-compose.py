@@ -28,8 +28,8 @@ SERVICE = "dsv41-flash-nvme"
 EXPECTED_PORT = "8020"
 EXPECTED_DEVICES = ["0", "1", "2", "3"]
 EXPECTED_MODEL_DIR = "/prod/models/deepseek-ai/DeepSeek-V4.1-Flash-1214"
-EXPECTED_ENGRAM_DIR = "/prod/engram-nvme"
-EXPECTED_KVPARK_DIR = "/prod/ablation/kvpark-ds"
+EXPECTED_ENGRAM_DIR = "/var/lib/engram-nvme"
+EXPECTED_KVPARK_DIR = "/var/lib/kvpark-sage"
 
 
 def fail(message: str) -> None:
@@ -93,10 +93,11 @@ def validate(config: dict) -> None:
         "RUST_LOG": "info",
         "SAGE_ENGRAM_NVME_PACK": "/engram/engram_v1.pack",
         "SAGE_ENGRAM_WARM_SNAPSHOT": "/engram/engram_hot.warm",
+        "SAGE_ENGRAM_ODIRECT": "1",
         "SAGE_ENGRAM_CACHE_GIB": "32",
         "SAGE_ENGRAM_STATS": "1",
         "SAGE_STEP_PROFILE": "1",
-        "SAGE_KVPARK_ODIRECT": "0",
+        "SAGE_KVPARK_ODIRECT": "1",
     }
     for key, value in expected_env.items():
         if env.get(key) != value:

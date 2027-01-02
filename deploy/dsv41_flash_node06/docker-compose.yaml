@@ -9,11 +9,10 @@
 # The runtime image is built from
 # helixml/deepseek-v4.1-flash-1214-rust-blackwell (PR #1, commit 5a6453f5)
 # on nvidia/cuda:13.2.0-runtime-ubuntu24.04. The 189.13 GiB host Engram tables
-# are packed into a 4 KiB-interleaved NVMe pack (/prod/engram-nvme/engram_v1.pack)
-# on a dedicated ZFS dataset (recordsize=4K, primarycache=metadata) with a
-# bounded 32 GiB unified MADV_NOHUGEPAGE host-RAM cache, 64-thread coalesced
-# pread, 3-phase singleflight, speculative lookahead/DSpark prefetch, and
-# streaming engram_hot.warm snapshots.
+# are packed into a 4 KiB-interleaved NVMe pack (/var/lib/engram-nvme/engram_v1.pack)
+# on ext4 (/dev/md0) with O_DIRECT + io_uring ReadFixed, a bounded 32 GiB
+# unified MADV_NOHUGEPAGE host-RAM cache, 3-phase singleflight, speculative
+# lookahead/DSpark prefetch, and streaming engram_hot.warm snapshots.
 #
 # GLM-5.3-Flash remains one TP2 replica (glm53sm120-b) on GPUs 4-5; the two
 # Nano-95B TP1 replicas are managed by deploy/nemochonk_nano_95b on GPUs 6-7.
@@ -47,10 +46,11 @@ x-dsv41-engine: &dsv41-engine
     RUST_LOG: info
     SAGE_ENGRAM_NVME_PACK: /engram/engram_v1.pack
     SAGE_ENGRAM_WARM_SNAPSHOT: /engram/engram_hot.warm
+    SAGE_ENGRAM_ODIRECT: "1"
     SAGE_ENGRAM_CACHE_GIB: "32"
     SAGE_ENGRAM_STATS: "1"
     SAGE_STEP_PROFILE: "1"
-    SAGE_KVPARK_ODIRECT: "0"
+    SAGE_KVPARK_ODIRECT: "1"
   command:
     - >-
       mkdir -p /app/models &&
@@ -65,8 +65,8 @@ services:
       - "127.0.0.1:8020:8020"
     volumes:
       - ${DSV41_MODEL_DIR:-/prod/models/deepseek-ai/DeepSeek-V4.1-Flash-1214}:/checkpoints/deepseek-4.1-flash-1214:ro
-      - ${DSV41_ENGRAM_DIR:-/prod/engram-nvme}:/engram
-      - ${DSV41_KVPARK_DIR:-/prod/ablation/kvpark-ds}:/var/lib/kvpark-sage
+      - ${DSV41_ENGRAM_DIR:-/var/lib/engram-nvme}:/engram
+      - ${DSV41_KVPARK_DIR:-/var/lib/kvpark-sage}:/var/lib/kvpark-sage
     deploy:
       resources:
         reservations:

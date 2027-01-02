@@ -11,15 +11,15 @@ custom Rust/CUDA SM120 runtime from
   Green Contexts `172` compute SMs + `16` comm SMs, native `DSpark-5` 3-layer
   MTP drafter).
 - **17,591,808 GDDR7 KV token capacity** + `128 GiB` persistent L3 NVMe
-  `kvpark` prefix cache (`/prod/ablation/kvpark-ds`, `SAGE_KVPARK_ODIRECT=0`).
+  `kvpark` prefix cache (`/var/lib/kvpark-sage` on `ext4`, `SAGE_KVPARK_ODIRECT=1`).
 - **NVMe-backed + 32 GiB unified host-RAM Engram tier**:
   - `189.13 GiB` host Engram tables packed into a 4 KiB-interleaved NVMe pack
-    (`/prod/engram-nvme/engram_v1.pack`, ZFS `recordsize=4K`,
-    `primarycache=metadata`).
+    (`/var/lib/engram-nvme/engram_v1.pack` on `ext4` `/dev/md0`,
+    `SAGE_ENGRAM_ODIRECT=1` with `io_uring` `ReadFixed`).
   - Bounded `32 GiB` unified cross-layer `MADV_NOHUGEPAGE` RAM cache (`122.7M`
-    rows), 64-thread coalesced `pread`, deadlock-free 3-phase singleflight,
-    speculative prefill/DSpark prefetch, last-512-token prompt-tail protection,
-    and streaming `engram_hot.warm` hot-set snapshots (`~1.8s` boot restore).
+    rows), deadlock-free 3-phase singleflight, speculative prefill/DSpark
+    prefetch, last-512-token prompt-tail protection, and streaming
+    `engram_hot.warm` hot-set snapshots.
 
 ## Measured 4-GPU Throughput on node06 (256 output tokens, 0 errors)
 
