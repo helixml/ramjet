@@ -3,6 +3,7 @@ pub mod adaptive;
 pub mod affinity_horizon;
 pub mod api_tokens;
 pub mod block_digest;
+pub mod capture;
 
 pub mod companion_attestation;
 pub mod companion_attestation_provisioner;

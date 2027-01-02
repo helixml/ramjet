@@ -28,6 +28,7 @@ use url::Url;
 
 use crate::{
     accounting::{Accounting, Admission, Outcome, RequestAccount},
+    capture::{CaptureCollector, TrafficCapture},
     config::{
         ApiProfile, CacheIsolationMode, Config, DsparkGuardMode, RankProbeScope,
         UpstreamAdmissionMode, UpstreamApiProfile, WarmupAdmissionMode,
@@ -194,6 +195,8 @@ struct Inner {
     failing_open: AtomicBool,
     /// Ingress authentication and per-principal usage accounting.
     accounting: Arc<Accounting>,
+    /// Automated, non-blocking, secret-redacted traffic capture.
+    traffic_capture: Arc<TrafficCapture>,
     /// Static + runtime-managed model aliases and outage fallbacks.
     model_aliases: Arc<ModelAliasStore>,
     /// Online per-upstream latency-gradient (GMSR/DLB) and error-folded cost model.
@@ -1143,6 +1146,7 @@ impl Proxy {
                 upstream_liveness,
                 failing_open: AtomicBool::new(false),
                 accounting,
+                traffic_capture: Arc::new(TrafficCapture::disabled()),
                 model_aliases,
                 latency_model,
                 cache_salt_secret,
@@ -1162,6 +1166,22 @@ impl Proxy {
         Arc::get_mut(&mut self.inner)
             .context("accounting must be installed before the proxy is shared")?
             .accounting = accounting;
+        Ok(())
+    }
+
+    /// Replaces the default disabled traffic capture with an active instance.
+    /// Must be called before the proxy is cloned into any server or task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the proxy has already been shared.
+    pub fn install_traffic_capture(
+        &mut self,
+        traffic_capture: Arc<TrafficCapture>,
+    ) -> anyhow::Result<()> {
+        Arc::get_mut(&mut self.inner)
+            .context("traffic capture must be installed before the proxy is shared")?
+            .traffic_capture = traffic_capture;
         Ok(())
     }
 
@@ -2332,6 +2352,21 @@ impl Proxy {
             .expect("response headers")
             .insert("x-ramjet-upstream", upstream.into());
 
+        let capture_collector = if status == StatusCode::OK {
+            let model_name = account.model.as_deref().or_else(|| {
+                self.inner
+                    .config
+                    .upstream_models
+                    .get(upstream)
+                    .map(String::as_str)
+            });
+            self.inner
+                .traffic_capture
+                .begin_request(endpoint, model_name, &body, streaming)
+        } else {
+            None
+        };
+
         let (sender, receiver) = mpsc::channel(STREAM_BUFFER_CHUNKS);
         let proxy = self.clone();
         tokio::spawn(async move {
@@ -2361,6 +2396,7 @@ impl Proxy {
                     request_id,
                     started,
                     account,
+                    capture_collector,
                 )
                 .await;
         });
@@ -2396,6 +2432,7 @@ impl Proxy {
         request_id: Option<String>,
         started: Instant,
         account: RequestAccount,
+        mut capture_collector: Option<CaptureCollector>,
     ) {
         let endpoint_label = endpoint.label();
         let mut usage = Accumulator::default();
@@ -2428,6 +2465,9 @@ impl Proxy {
                     let received = started.elapsed();
                     first_byte.get_or_insert(received);
                     bytes_out += chunk.len();
+                    if let Some(collector) = capture_collector.as_mut() {
+                        collector.feed_chunk(&chunk);
+                    }
                     let check_first = streaming && first_token.is_none();
                     if check_first {
                         feed_sse_chunk(&mut usage, &mut parse_buffer, &chunk);
@@ -2515,6 +2555,14 @@ impl Proxy {
                     .observe(ttft.as_secs_f64());
             }
             if status == StatusCode::OK && endpoint.is_generation() {
+                if let Some(collector) = capture_collector.take() {
+                    self.inner.traffic_capture.finish_request(
+                        collector,
+                        request_id.clone(),
+                        upstream,
+                        &usage,
+                    );
+                }
                 if let Some(guard) = prefix_single_flight_guard.as_mut() {
                     guard.mark_warm();
                 }

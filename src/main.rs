@@ -12,6 +12,7 @@ use prometheus::{Encoder, Registry, TextEncoder};
 use ramjet::{
     accounting::{self, Accounting},
     adaptive::Adaptive,
+    capture::{self, TrafficCapture},
     config::Config,
     kv_consumer::KvEventConsumers,
     machineview,
@@ -102,6 +103,13 @@ async fn main() -> anyhow::Result<()> {
         .context("initialize API token accounting")?,
     );
     proxy.install_accounting(Arc::clone(&accounting))?;
+    let capture_settings =
+        capture::Settings::from_env().context("invalid traffic capture configuration")?;
+    let traffic_capture = Arc::new(
+        TrafficCapture::new(capture_settings, Some(&registry))
+            .context("initialize automated traffic capture")?,
+    );
+    proxy.install_traffic_capture(traffic_capture)?;
     if let Some(state_dir) = accounting_settings.state_dir.as_deref() {
         let model_aliases = Arc::new(
             ModelAliasStore::load(

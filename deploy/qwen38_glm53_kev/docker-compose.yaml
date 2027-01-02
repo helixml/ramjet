@@ -25,6 +25,9 @@ services:
       # Minted API token hashes and the per-token usage store
       # (docs/api-tokens.md). Root-owned mode 0700 on the host.
       - /var/lib/ramjet-api:/var/lib/ramjet-api
+      # Automated secret-redacted traffic capture for adapter/drafter training.
+      # Root-owned mode 0700 on the host (/prod ZFS pool, 400+ GiB free).
+      - /prod/ramjet-capture:/var/lib/ramjet-capture
       # Host telemetry for the dashboard (web/README.md#host-telemetry):
       # network rates, RAPL power, filesystem usage, and the host name.
       - /:/host:ro
@@ -63,6 +66,12 @@ services:
       # do not check keys, so never run this off behind a pass-through Caddy.
       RJ_API_TOKENS_MODE: ${RJ_API_TOKENS_MODE:-on}
       RJ_API_STATE_DIR: /var/lib/ramjet-api
+      # Automated secret-redacted traffic capture for DSpark / LoRA adapter training.
+      # Non-blocking bounded queue, daily rotation, mode 0600 files; unset RJ_CAPTURE_DIR to disable.
+      RJ_CAPTURE_DIR: ${RJ_CAPTURE_DIR:-/var/lib/ramjet-capture}
+      RJ_CAPTURE_MODELS: "${RJ_CAPTURE_MODELS:-}"
+      RJ_CAPTURE_SAMPLE_RATE: "${RJ_CAPTURE_SAMPLE_RATE:-1.0}"
+      RJ_CAPTURE_MAX_BYTES_PER_DAY: "${RJ_CAPTURE_MAX_BYTES_PER_DAY:-2147483648}"
       RJ_ADVERTISE_CTX_MARGIN: "8192"
       RJ_MAX_TOKENS_STRIP: "0"
       RJ_AFFINITY: prefix
