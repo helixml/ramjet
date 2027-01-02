@@ -36,7 +36,7 @@ class QwenGlmKevDeployTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.validator.validate(changed)
 
-    def test_long_prompt_lane_is_off_but_names_the_flash_422b_tp4_replica(self):
+    def test_long_prompt_lane_is_off_but_names_the_dsv41_flash_replica(self):
         environment = self.document["services"]["ds4-loadbalancer"]["environment"]
         self.assertEqual(environment["RJ_ROUTE_LONG_PROMPT_BYTES"], "0")
         lanes = environment["RJ_ROUTE_LONG_PROMPT_UPSTREAMS"].split(",")
@@ -45,14 +45,14 @@ class QwenGlmKevDeployTests(unittest.TestCase):
             upstreams,
             [
                 "http://glm53sm120-b:8000",
-                "http://nemochonk-flash-422b:8000",
+                "http://dsv41-flash-nvme:8020",
                 "http://nemochonk-nano-95b-preview:8000",
                 "http://nemochonk-nano-95b-preview-b:8000",
             ],
         )
         self.assertEqual(
             [upstream for upstream, lane in zip(upstreams, lanes) if lane == "lane"],
-            ["http://nemochonk-flash-422b:8000"],
+            ["http://dsv41-flash-nvme:8020"],
         )
 
     def test_long_prompt_lane_render_is_fail_closed(self):
@@ -83,7 +83,7 @@ class QwenGlmKevDeployTests(unittest.TestCase):
         self.assertEqual(environment["RJ_ROUTE_LONG_SESSION_TOKENS"], "48000")
         self.assertEqual(
             environment["RJ_ROUTE_LONG_SESSION_CAPACITY_TOKENS"],
-            "500000,3109727,5186681,5186681",
+            "500000,17591808,5186681,5186681",
         )
         for key, value in (
             ("RJ_ROUTE_LONG_SESSION_TOKENS", None),

@@ -1,0 +1,74 @@
+# Canonical source: helixml/ramjet/deploy/dsv41_flash_node06/docker-compose.yaml
+#
+# node06 4-GPU EP4/DP4 replica for deepseek-ai/DeepSeek-V4.1-Flash-1214
+# (NVMe-backed + 32 GiB unified host-RAM Engram cache) on four RTX PRO 6000
+# Blackwell (SM120) GPUs 0-3 (NUMA node 0). This is an independent Compose
+# project: the shared Ramjet load balancer and the other node06 stacks are
+# deliberately absent, so this engine can be recreated while its peers serve.
+#
+# The runtime image is built from
+# helixml/deepseek-v4.1-flash-1214-rust-blackwell (PR #1, commit 5a6453f5)
+# on nvidia/cuda:13.2.0-runtime-ubuntu24.04. The 189.13 GiB host Engram tables
+# are packed into a 4 KiB-interleaved NVMe pack (/var/lib/engram-nvme/engram_v1.pack)
+# on ext4 (/dev/md0) with O_DIRECT + io_uring ReadFixed, a bounded 32 GiB
+# unified MADV_NOHUGEPAGE host-RAM cache, 3-phase singleflight, speculative
+# lookahead/DSpark prefetch, and streaming engram_hot.warm snapshots.
+#
+# GLM-5.3-Flash remains one TP2 replica (glm53sm120-b) on GPUs 4-5; the two
+# Nano-95B TP1 replicas are managed by deploy/nemochonk_nano_95b on GPUs 6-7.
+# nemochonk-flash-422b remains stopped on disk for instant rollback.
+
+name: dsv41_flash_node06
+
+x-dsv41-engine: &dsv41-engine
+  image: sha256:811b0e8708cf2f63773ba7b9bb9496dc3f26cabc3573ca9caa6fcd9b4ef1af62
+  pull_policy: never
+  labels:
+    ai.ramjet.model.repository: deepseek-ai/DeepSeek-V4.1-Flash-1214
+    ai.ramjet.runtime.repository: helixml/deepseek-v4.1-flash-1214-rust-blackwell
+    ai.ramjet.runtime.revision: 5a6453f5e912758e0e7018ecba8624b72fab7a6e
+    ai.ramjet.runtime.pr: pull/1
+    ai.ramjet.runtime.base-image: nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:7fada70c5ed1b85cb3c15b53f51300fdacff1c31466a20e4f2b29ad952fd63a2
+  entrypoint: ["sh", "-c"]
+  working_dir: /app
+  restart: unless-stopped
+  init: true
+  ipc: host
+  stop_grace_period: 120s
+  # GPUs 0-3 sit on NUMA node 0.
+  cpuset: "0-11,24-35"
+  ulimits:
+    memlock: -1
+    stack: 67108864
+    nofile: {soft: 1048576, hard: 1048576}
+  environment:
+    CUDA_DEVICE_ORDER: PCI_BUS_ID
+    RUST_LOG: info
+    SAGE_ENGRAM_NVME_PACK: /engram/engram_v1.pack
+    SAGE_ENGRAM_WARM_SNAPSHOT: /engram/engram_hot.warm
+    SAGE_ENGRAM_ODIRECT: "1"
+    SAGE_ENGRAM_CACHE_GIB: "32"
+    SAGE_ENGRAM_STATS: "1"
+    SAGE_STEP_PROFILE: "1"
+    SAGE_KVPARK_ODIRECT: "1"
+  command:
+    - >-
+      mkdir -p /app/models &&
+      ln -sfn /checkpoints/deepseek-4.1-flash-1214 /app/models/deepseek-4.1-flash-1214 &&
+      exec /usr/local/bin/ds serve --host 0.0.0.0 --port 8020 --max-num-seqs ${MAX_NUM_SEQS:-256}
+
+services:
+  dsv41-flash-nvme:
+    <<: *dsv41-engine
+    container_name: dsv41-flash-nvme
+    ports:
+      - "127.0.0.1:8020:8020"
+    volumes:
+      - ${DSV41_MODEL_DIR:-/prod/models/deepseek-ai/DeepSeek-V4.1-Flash-1214}:/checkpoints/deepseek-4.1-flash-1214:ro
+      - ${DSV41_ENGRAM_DIR:-/var/lib/engram-nvme}:/engram
+      - ${DSV41_KVPARK_DIR:-/var/lib/kvpark-sage}:/var/lib/kvpark-sage
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - {driver: nvidia, device_ids: ["0", "1", "2", "3"], capabilities: [gpu]}

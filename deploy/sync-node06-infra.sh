@@ -22,6 +22,7 @@ infra_root=$(git -C "$1" rev-parse --show-toplevel)
 stacks=(
   qwen38_glm53_kev
   glm53_flash_sm120
+  dsv41_flash_node06
   nemochonk_flash_422b
   nemochonk_nano_95b
   qwen4_35b_a3b
