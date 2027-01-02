@@ -313,6 +313,15 @@ impl Accounting {
         self.tokens.is_some()
     }
 
+    /// Snapshot of all minted tokens for dashboard selectors (never includes secrets).
+    #[must_use]
+    pub fn list_tokens(&self) -> Vec<TokenView> {
+        self.tokens
+            .as_ref()
+            .map(|store| store.list(unix_ms()))
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn ledger(&self) -> &Arc<UsageLedger> {
         &self.ledger

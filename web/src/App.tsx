@@ -18,6 +18,7 @@ import { TabBar, useTabs, type TabDef } from "@/components/Tabs"
 import { TokenDetail } from "@/components/TokenDetail"
 import { ManagementTab, type ManagementSection } from "@/components/ManagementTab"
 import { UsageTab } from "@/components/UsageTab"
+import { CaptureTab } from "@/components/CaptureTab"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -129,11 +130,12 @@ const TABS: TabDef[] = [
   { id: "gpus", label: "GPUs" },
   { id: "system", label: "System" },
   { id: "usage", label: "Usage" },
+  { id: "capture", label: "Capture" },
   { id: "management", label: "Management" },
 ]
 
 /** Tabs that read the accounting / management APIs rather than the machine-view sampler. */
-const ACCOUNTING_TABS = new Set(["usage", "management"])
+const ACCOUNTING_TABS = new Set(["usage", "capture", "management"])
 
 const MANAGEMENT_SECTIONS = new Set<ManagementSection>(["all", "models", "usage", "tokens"])
 
@@ -1004,6 +1006,10 @@ function Dashboard({
           onModelFilter={setUsageModel}
           onUnauthorized={onSessionExpired}
         />
+      ) : null}
+
+      {tab === "capture" ? (
+        <CaptureTab onUnauthorized={onSessionExpired} />
       ) : null}
 
       {tab === "management" && managementTokenId ? (
