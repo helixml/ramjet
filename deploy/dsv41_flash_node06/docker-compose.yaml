@@ -21,13 +21,13 @@
 name: dsv41_flash_node06
 
 x-dsv41-engine: &dsv41-engine
-  image: ${DSV41_IMAGE:-sha256:6e02c22077046d8b50972c8d98af07c126065ad33d4cf435a89f440af1380671}
+  image: ${DSV41_IMAGE:-sha256:ab31f2aee5d63204ea7525278a09bb5731b3dabdb48d21707d071c18a92bc1f8}
   pull_policy: never
   labels:
     ai.ramjet.model.repository: deepseek-ai/DeepSeek-V4.1-Flash-1214
     ai.ramjet.runtime.repository: helixml/deepseek-v4.1-flash-1214-rust-blackwell
-    ai.ramjet.runtime.revision: 35b58feb7e87cd19d67a0828a8cf324bfe90e19e
-    ai.ramjet.runtime.pr: pull/6
+    ai.ramjet.runtime.revision: 19385722feacd4dd8c4829215a6bada9b355681c
+    ai.ramjet.runtime.pr: pull/7
     ai.ramjet.runtime.base-image: nvidia/cuda:13.2.0-runtime-ubuntu24.04@sha256:7fada70c5ed1b85cb3c15b53f51300fdacff1c31466a20e4f2b29ad952fd63a2
   entrypoint: ["sh", "-c"]
   working_dir: /app
