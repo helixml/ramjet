@@ -109,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
         TrafficCapture::new(capture_settings, Some(&registry))
             .context("initialize automated traffic capture")?,
     );
-    proxy.install_traffic_capture(traffic_capture)?;
+    proxy.install_traffic_capture(Arc::clone(&traffic_capture))?;
     if let Some(state_dir) = accounting_settings.state_dir.as_deref() {
         let model_aliases = Arc::new(
             ModelAliasStore::load(
@@ -185,8 +185,9 @@ async fn main() -> anyhow::Result<()> {
         metrics_api = metrics_api.merge(auth.protect(controller.router()));
     }
     // Usage names tokens, so it shares the dashboard's gate when one exists.
-    // Token management and model alias mutations are only mounted behind it.
+    // Token management, model alias mutations, and capture mutations are only mounted behind it.
     let models_backend = Arc::new(proxy.clone());
+    let configured_models = config.upstream_models.clone();
     metrics_api = if let Some(auth) = &ui_auth {
         metrics_api
             .merge(auth.protect(accounting.usage_router()))
@@ -198,12 +199,22 @@ async fn main() -> anyhow::Result<()> {
             .merge(auth.protect(model_aliases::manage_router(
                 models_backend as Arc<dyn model_aliases::ModelsBackend>,
             )))
+            .merge(auth.protect(capture::router(
+                Arc::clone(&traffic_capture),
+                Arc::clone(&accounting),
+                configured_models,
+            )))
     } else {
         metrics_api
             .merge(accounting.usage_router())
             .merge(model_aliases::read_router(
                 models_backend as Arc<dyn model_aliases::ModelsBackend>,
                 false,
+            ))
+            .merge(capture::read_router(
+                Arc::clone(&traffic_capture),
+                Arc::clone(&accounting),
+                configured_models,
             ))
     };
     let api_listener = TcpListener::bind(config.api_addr)

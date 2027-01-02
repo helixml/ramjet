@@ -2360,9 +2360,13 @@ impl Proxy {
                     .get(upstream)
                     .map(String::as_str)
             });
-            self.inner
-                .traffic_capture
-                .begin_request(endpoint, model_name, &body, streaming)
+            self.inner.traffic_capture.begin_request(
+                endpoint,
+                model_name,
+                account.principal.as_ref(),
+                &body,
+                streaming,
+            )
         } else {
             None
         };

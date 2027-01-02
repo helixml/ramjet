@@ -5,23 +5,40 @@
 //! disks or full queues can never block or degrade inference serving.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use parking_lot::{Mutex, RwLock};
 use prometheus::{IntCounter, IntCounterVec, Opts, Registry};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use crate::{shims::Endpoint, usage::Accumulator};
+use crate::{
+    accounting::{Accounting, PRINCIPAL_ANONYMOUS, PRINCIPAL_MASTER},
+    api_tokens::write_private_atomic,
+    shims::Endpoint,
+    usage::Accumulator,
+};
 
 const DEFAULT_MAX_BYTES_PER_DAY: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -29,6 +46,83 @@ const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const DEFAULT_QUEUE_CAPACITY: usize = 256;
 const FILE_MODE_OWNER_RW: u32 = 0o600;
 const DIR_MODE_OWNER_RWX: u32 = 0o700;
+const CONFIG_FILE_NAME: &str = "capture-config.json";
+const MAX_FILTER_ENTRIES: usize = 256;
+const MAX_FILTER_ITEM_BYTES: usize = 256;
+
+fn default_sample_rate() -> f64 {
+    1.0
+}
+
+fn default_max_bytes_per_day() -> u64 {
+    DEFAULT_MAX_BYTES_PER_DAY
+}
+
+/// Runtime-mutable traffic capture configuration persisted to `<capture_dir>/capture-config.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeCaptureConfig {
+    /// Whether live capture is currently active.
+    pub enabled: bool,
+    /// Allowlist of canonical model IDs to capture. Empty captures all models.
+    #[serde(default)]
+    pub models: BTreeSet<String>,
+    /// Allowlist of principals (minted token IDs or `master`/`anonymous`). Empty captures all.
+    #[serde(default)]
+    pub principals: BTreeSet<String>,
+    /// Fraction of eligible completed requests to capture (`0.0..=1.0`).
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: f64,
+    /// Maximum bytes written per UTC day before dropping further records until rotation.
+    #[serde(default = "default_max_bytes_per_day")]
+    pub max_bytes_per_day: u64,
+}
+
+impl Default for RuntimeCaptureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            models: BTreeSet::new(),
+            principals: BTreeSet::new(),
+            sample_rate: 1.0,
+            max_bytes_per_day: DEFAULT_MAX_BYTES_PER_DAY,
+        }
+    }
+}
+
+/// Breakdown of dropped capture records by reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DroppedStats {
+    pub total: u64,
+    pub queue_full: u64,
+    pub daily_budget_exceeded: u64,
+    pub request_too_large: u64,
+    pub invalid_json: u64,
+    pub io_error: u64,
+}
+
+/// Live in-memory capture statistics exposed to the Admin API and Dashboard UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CaptureStatsSnapshot {
+    pub written_total: u64,
+    pub bytes_total: u64,
+    pub redactions_total: u64,
+    pub dropped_total: DroppedStats,
+    pub bytes_today: u64,
+    pub current_file: Option<String>,
+    pub by_model: BTreeMap<String, u64>,
+    pub by_principal: BTreeMap<String, u64>,
+}
+
+/// Errors returned when updating runtime capture configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("traffic capture is not configured (set RJ_CAPTURE_DIR)")]
+    Unconfigured,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("failed to persist capture configuration: {0}")]
+    Persist(String),
+}
 
 /// Configuration for automated traffic capture.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,8 +130,12 @@ pub struct Settings {
     /// Directory where daily rotated `capture-YYYY-MM-DD.jsonl` files are written.
     /// `None` disables capture completely.
     pub dir: Option<PathBuf>,
+    /// Initial enabled state when no persisted `capture-config.json` exists yet.
+    pub enabled: bool,
     /// Allowlist of canonical model IDs to capture. Empty captures all models.
     pub models: BTreeSet<String>,
+    /// Allowlist of principals to capture. Empty captures all principals.
+    pub principals: BTreeSet<String>,
     /// Fraction of eligible completed requests to capture (`0.0..=1.0`).
     pub sample_rate: f64,
     /// Maximum bytes written per UTC day before dropping further records until rotation.
@@ -54,7 +152,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             dir: None,
+            enabled: true,
             models: BTreeSet::new(),
+            principals: BTreeSet::new(),
             sample_rate: 1.0,
             max_bytes_per_day: DEFAULT_MAX_BYTES_PER_DAY,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
@@ -90,9 +190,28 @@ impl Settings {
                 settings.dir = Some(PathBuf::from(trimmed));
             }
         }
+        if let Some(raw) = lookup("RJ_CAPTURE_ENABLED") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                settings.enabled = match trimmed.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "on" | "yes" => true,
+                    "0" | "false" | "off" | "no" => false,
+                    _ => bail!("invalid RJ_CAPTURE_ENABLED: {trimmed}"),
+                };
+            }
+        }
         if let Some(models) = lookup("RJ_CAPTURE_MODELS") {
             for model in models.split(',').map(str::trim).filter(|m| !m.is_empty()) {
                 settings.models.insert(model.to_owned());
+            }
+        }
+        if let Some(principals) = lookup("RJ_CAPTURE_PRINCIPALS") {
+            for principal in principals
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                settings.principals.insert(principal.to_owned());
             }
         }
         if let Some(raw) = lookup("RJ_CAPTURE_SAMPLE_RATE") {
@@ -160,7 +279,7 @@ impl Settings {
 
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.dir.is_some() && self.sample_rate > 0.0
+        self.dir.is_some() && self.enabled && self.sample_rate > 0.0
     }
 }
 
@@ -207,16 +326,97 @@ impl CaptureMetrics {
         })
     }
 
-    fn record_drop(&self, reason: &str) {
+    fn record_drop(&self, stats: &Mutex<CaptureStatsSnapshot>, reason: &str) {
         self.dropped.with_label_values(&[reason]).inc();
+        let mut s = stats.lock();
+        s.dropped_total.total = s.dropped_total.total.saturating_add(1);
+        match reason {
+            "queue_full" => {
+                s.dropped_total.queue_full = s.dropped_total.queue_full.saturating_add(1);
+            }
+            "daily_budget_exceeded" => {
+                s.dropped_total.daily_budget_exceeded =
+                    s.dropped_total.daily_budget_exceeded.saturating_add(1);
+            }
+            "request_too_large" => {
+                s.dropped_total.request_too_large =
+                    s.dropped_total.request_too_large.saturating_add(1);
+            }
+            "invalid_json" => {
+                s.dropped_total.invalid_json = s.dropped_total.invalid_json.saturating_add(1);
+            }
+            "io_error" => s.dropped_total.io_error = s.dropped_total.io_error.saturating_add(1),
+            _ => {}
+        }
     }
+}
+
+fn validate_runtime_config(config: RuntimeCaptureConfig) -> Result<RuntimeCaptureConfig, String> {
+    if !config.sample_rate.is_finite() || !(0.0..=1.0).contains(&config.sample_rate) {
+        return Err(format!(
+            "sample_rate must be a finite number in 0.0..=1.0, got {}",
+            config.sample_rate
+        ));
+    }
+    if config.max_bytes_per_day == 0 {
+        return Err("max_bytes_per_day must be > 0".to_owned());
+    }
+    let models = normalize_filter_set(config.models, "models")?;
+    let principals = normalize_filter_set(config.principals, "principals")?;
+    Ok(RuntimeCaptureConfig {
+        enabled: config.enabled,
+        models,
+        principals,
+        sample_rate: config.sample_rate,
+        max_bytes_per_day: config.max_bytes_per_day,
+    })
+}
+
+fn normalize_filter_set(items: BTreeSet<String>, field: &str) -> Result<BTreeSet<String>, String> {
+    let mut normalized = BTreeSet::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_FILTER_ITEM_BYTES {
+            return Err(format!(
+                "{field} entry exceeds {MAX_FILTER_ITEM_BYTES} bytes"
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(format!("{field} entry contains control characters"));
+        }
+        normalized.insert(trimmed.to_owned());
+        if normalized.len() > MAX_FILTER_ENTRIES {
+            return Err(format!(
+                "{field} may contain at most {MAX_FILTER_ENTRIES} entries"
+            ));
+        }
+    }
+    Ok(normalized)
+}
+
+fn load_persisted_config(dir: &Path) -> anyhow::Result<Option<RuntimeCaptureConfig>> {
+    let path = dir.join(CONFIG_FILE_NAME);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read(&path).with_context(|| format!("read capture config {}", path.display()))?;
+    let parsed: RuntimeCaptureConfig = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse capture config {}", path.display()))?;
+    let validated = validate_runtime_config(parsed)
+        .map_err(|msg| anyhow::anyhow!("invalid capture config {}: {msg}", path.display()))?;
+    Ok(Some(validated))
 }
 
 /// Non-blocking handle installed on `Proxy` for automated traffic capture.
 pub struct TrafficCapture {
     settings: Settings,
+    runtime_config: Arc<RwLock<RuntimeCaptureConfig>>,
+    stats: Arc<Mutex<CaptureStatsSnapshot>>,
     tx: Option<mpsc::Sender<PendingCapture>>,
-    writer: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     sample_seq: AtomicU64,
     metrics: CaptureMetrics,
 }
@@ -241,78 +441,174 @@ impl TrafficCapture {
     pub fn disabled() -> Self {
         Self {
             settings: Settings::default(),
+            runtime_config: Arc::new(RwLock::new(RuntimeCaptureConfig::default())),
+            stats: Arc::new(Mutex::new(CaptureStatsSnapshot::default())),
             tx: None,
-            writer: parking_lot::Mutex::new(None),
+            writer: Mutex::new(None),
             sample_seq: AtomicU64::new(0),
             metrics: CaptureMetrics::new(None).expect("unregistered capture metrics"),
         }
     }
 
     /// Initialize capture from settings, spawning a dedicated background writer thread
-    /// when `settings.dir` is set.
+    /// whenever `settings.dir` is set so capture can be toggled live without restarting.
     ///
     /// # Errors
     ///
-    /// Returns an error if the capture directory cannot be created or metrics fail to register.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if `settings.is_enabled()` is true while `settings.dir` is `None`.
+    /// Returns an error if the capture directory cannot be created, persisted config is
+    /// invalid, or metrics fail to register.
     pub fn new(settings: Settings, registry: Option<&Registry>) -> anyhow::Result<Self> {
         let metrics = CaptureMetrics::new(registry)?;
-        if !settings.is_enabled() {
+        let Some(dir) = settings.dir.clone() else {
             return Ok(Self {
                 settings,
+                runtime_config: Arc::new(RwLock::new(RuntimeCaptureConfig::default())),
+                stats: Arc::new(Mutex::new(CaptureStatsSnapshot::default())),
                 tx: None,
-                writer: parking_lot::Mutex::new(None),
+                writer: Mutex::new(None),
                 sample_seq: AtomicU64::new(0),
                 metrics,
             });
-        }
-        let dir = settings.dir.clone().expect("enabled capture has dir");
+        };
         ensure_private_dir(&dir)?;
 
+        let initial_config = match load_persisted_config(&dir)? {
+            Some(persisted) => persisted,
+            None => validate_runtime_config(RuntimeCaptureConfig {
+                enabled: settings.enabled,
+                models: settings.models.clone(),
+                principals: settings.principals.clone(),
+                sample_rate: settings.sample_rate,
+                max_bytes_per_day: settings.max_bytes_per_day,
+            })
+            .map_err(anyhow::Error::msg)?,
+        };
+
+        let today = utc_day_string(unix_ms());
+        let today_file = format!("capture-{today}.jsonl");
+        let existing_bytes_today = fs::metadata(dir.join(&today_file)).map_or(0, |m| m.len());
+        let initial_stats = CaptureStatsSnapshot {
+            bytes_today: existing_bytes_today,
+            current_file: (existing_bytes_today > 0).then_some(today_file),
+            ..CaptureStatsSnapshot::default()
+        };
+
+        let runtime_config = Arc::new(RwLock::new(initial_config.clone()));
+        let stats = Arc::new(Mutex::new(initial_stats));
+
         let (tx, rx) = mpsc::channel::<PendingCapture>(settings.queue_capacity);
-        let writer_dir = dir;
-        let max_bytes_per_day = settings.max_bytes_per_day;
+        let writer_dir = dir.clone();
+        let writer_config = Arc::clone(&runtime_config);
+        let writer_stats = Arc::clone(&stats);
         let writer_metrics = metrics.clone();
         let handle = std::thread::Builder::new()
             .name("ramjet-capture".to_owned())
             .spawn(move || {
-                run_writer_loop(rx, &writer_dir, max_bytes_per_day, &writer_metrics);
+                run_writer_loop(
+                    rx,
+                    &writer_dir,
+                    &writer_config,
+                    &writer_stats,
+                    &writer_metrics,
+                );
             })
             .context("spawn ramjet-capture writer thread")?;
 
         tracing::info!(
-            dir = %settings.dir.as_ref().expect("dir").display(),
-            models = ?settings.models,
-            sample_rate = settings.sample_rate,
-            max_bytes_per_day = settings.max_bytes_per_day,
-            "automated traffic capture enabled"
+            dir = %dir.display(),
+            enabled = initial_config.enabled,
+            models = ?initial_config.models,
+            principals = ?initial_config.principals,
+            sample_rate = initial_config.sample_rate,
+            max_bytes_per_day = initial_config.max_bytes_per_day,
+            "automated traffic capture initialized"
         );
 
         Ok(Self {
             settings,
+            runtime_config,
+            stats,
             tx: Some(tx),
-            writer: parking_lot::Mutex::new(Some(handle)),
+            writer: Mutex::new(Some(handle)),
             sample_seq: AtomicU64::new(0),
             metrics,
         })
     }
 
-    /// Whether capture is active.
+    /// Whether a capture directory is configured (and live toggling is available).
     #[must_use]
-    pub fn is_enabled(&self) -> bool {
+    pub fn is_configured(&self) -> bool {
         self.tx.is_some()
     }
 
-    /// Begin capturing a request if it matches endpoint, model, size, and sample rate.
+    /// Whether capture is currently active.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        if self.tx.is_none() {
+            return false;
+        }
+        let cfg = self.runtime_config.read();
+        cfg.enabled && cfg.sample_rate > 0.0
+    }
+
+    /// Configured capture directory, if any.
+    #[must_use]
+    pub fn capture_dir(&self) -> Option<&Path> {
+        self.settings.dir.as_deref()
+    }
+
+    /// Current runtime capture configuration snapshot.
+    #[must_use]
+    pub fn runtime_config(&self) -> RuntimeCaptureConfig {
+        self.runtime_config.read().clone()
+    }
+
+    /// Current in-memory capture statistics snapshot.
+    #[must_use]
+    pub fn stats_snapshot(&self) -> CaptureStatsSnapshot {
+        self.stats.lock().clone()
+    }
+
+    /// Validate, atomically persist to `<capture_dir>/capture-config.json` (mode `0600`),
+    /// and apply updated runtime capture settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Unconfigured`] if `RJ_CAPTURE_DIR` is not set,
+    /// [`ConfigError::Invalid`] if validation fails, or [`ConfigError::Persist`] on I/O error.
+    pub fn update_config(
+        &self,
+        next: RuntimeCaptureConfig,
+    ) -> Result<RuntimeCaptureConfig, ConfigError> {
+        let Some(dir) = self.settings.dir.as_deref() else {
+            return Err(ConfigError::Unconfigured);
+        };
+        let validated = validate_runtime_config(next).map_err(ConfigError::Invalid)?;
+        let bytes = serde_json::to_vec_pretty(&validated)
+            .map_err(|err| ConfigError::Persist(err.to_string()))?;
+        let config_path = dir.join(CONFIG_FILE_NAME);
+        write_private_atomic(&config_path, &bytes)
+            .map_err(|err| ConfigError::Persist(err.to_string()))?;
+        *self.runtime_config.write() = validated.clone();
+        tracing::info!(
+            enabled = validated.enabled,
+            models = ?validated.models,
+            principals = ?validated.principals,
+            sample_rate = validated.sample_rate,
+            max_bytes_per_day = validated.max_bytes_per_day,
+            "updated runtime traffic capture configuration"
+        );
+        Ok(validated)
+    }
+
+    /// Begin capturing a request if it matches endpoint, model, principal, size, and sample rate.
     /// Returns `None` with zero heap allocation when disabled or not selected.
     #[must_use]
     pub fn begin_request(
         &self,
         endpoint: Endpoint,
         model: Option<&str>,
+        principal: &str,
         request_body: &Bytes,
         streaming: bool,
     ) -> Option<CaptureCollector> {
@@ -320,22 +616,33 @@ impl TrafficCapture {
         if !matches!(endpoint, Endpoint::Chat | Endpoint::Responses) {
             return None;
         }
-        if !self.settings.models.is_empty() {
-            let m = model?;
-            if !self.settings.models.contains(m) {
+        let sample_rate = {
+            let cfg = self.runtime_config.read();
+            if !cfg.enabled || cfg.sample_rate <= 0.0 {
                 return None;
             }
-        }
+            if !cfg.models.is_empty() {
+                let m = model?;
+                if !cfg.models.contains(m) {
+                    return None;
+                }
+            }
+            if !cfg.principals.is_empty() && !cfg.principals.contains(principal) {
+                return None;
+            }
+            cfg.sample_rate
+        };
         if request_body.len() > self.settings.max_request_bytes {
-            self.metrics.record_drop("request_too_large");
+            self.metrics.record_drop(&self.stats, "request_too_large");
             return None;
         }
-        if !self.should_sample() {
+        if !self.should_sample(sample_rate) {
             return None;
         }
         Some(CaptureCollector::new(
             endpoint,
             model.map(str::to_owned),
+            principal.to_owned(),
             request_body.clone(),
             streaming,
             self.settings.max_response_bytes,
@@ -358,17 +665,21 @@ impl TrafficCapture {
         let pending = collector.into_pending(ts_ms, request_id, upstream, usage);
         if let Err(err) = tx.try_send(pending) {
             match err {
-                mpsc::error::TrySendError::Full(_) => self.metrics.record_drop("queue_full"),
-                mpsc::error::TrySendError::Closed(_) => self.metrics.record_drop("writer_closed"),
+                mpsc::error::TrySendError::Full(_) => {
+                    self.metrics.record_drop(&self.stats, "queue_full");
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    self.metrics.record_drop(&self.stats, "writer_closed");
+                }
             }
         }
     }
 
-    fn should_sample(&self) -> bool {
-        if self.settings.sample_rate >= 1.0 {
+    fn should_sample(&self, sample_rate: f64) -> bool {
+        if sample_rate >= 1.0 {
             return true;
         }
-        if self.settings.sample_rate <= 0.0 {
+        if sample_rate <= 0.0 {
             return false;
         }
         // Deterministic golden-ratio Weyl sequence for uniform, lock-free sampling.
@@ -377,7 +688,7 @@ impl TrafficCapture {
             let seq = self.sample_seq.fetch_add(1, Ordering::Relaxed);
             (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64 / ((1_u64 << 53) as f64)
         };
-        frac < self.settings.sample_rate
+        frac < sample_rate
     }
 }
 
@@ -385,6 +696,7 @@ impl TrafficCapture {
 pub struct CaptureCollector {
     endpoint: Endpoint,
     model: Option<String>,
+    principal: String,
     request_body: Bytes,
     streaming: bool,
     max_response_bytes: usize,
@@ -413,6 +725,7 @@ impl CaptureCollector {
     fn new(
         endpoint: Endpoint,
         model: Option<String>,
+        principal: String,
         request_body: Bytes,
         streaming: bool,
         max_response_bytes: usize,
@@ -420,6 +733,7 @@ impl CaptureCollector {
         Self {
             endpoint,
             model,
+            principal,
             request_body,
             streaming,
             max_response_bytes,
@@ -638,6 +952,7 @@ impl CaptureCollector {
             request_id,
             endpoint: self.endpoint,
             model: self.model,
+            principal: self.principal,
             upstream,
             streaming: self.streaming,
             prompt_tokens: f64_to_u64(usage.prompt),
@@ -682,6 +997,7 @@ struct PendingCapture {
     request_id: Option<String>,
     endpoint: Endpoint,
     model: Option<String>,
+    principal: String,
     upstream: usize,
     streaming: bool,
     prompt_tokens: Option<u64>,
@@ -694,29 +1010,35 @@ struct PendingCapture {
 
 struct DailyWriter {
     dir: PathBuf,
-    max_bytes_per_day: u64,
     current_day: String,
+    current_file: Option<String>,
     bytes_today: u64,
     writer: Option<BufWriter<File>>,
 }
 
 impl DailyWriter {
-    fn new(dir: &Path, max_bytes_per_day: u64) -> Self {
+    fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            max_bytes_per_day,
             current_day: String::new(),
+            current_file: None,
             bytes_today: 0,
             writer: None,
         }
     }
 
-    fn write_line(&mut self, day: &str, line: &[u8]) -> anyhow::Result<bool> {
+    fn write_line(
+        &mut self,
+        day: &str,
+        line: &[u8],
+        max_bytes_per_day: u64,
+    ) -> anyhow::Result<bool> {
         if self.current_day != day {
             if let Some(mut old) = self.writer.take() {
                 let _ = old.flush();
             }
-            let path = self.dir.join(format!("capture-{day}.jsonl"));
+            let file_name = format!("capture-{day}.jsonl");
+            let path = self.dir.join(&file_name);
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -725,12 +1047,13 @@ impl DailyWriter {
                 .with_context(|| format!("open capture file {}", path.display()))?;
             let existing_len = file.metadata().map_or(0, |m| m.len());
             day.clone_into(&mut self.current_day);
+            self.current_file = Some(file_name);
             self.bytes_today = existing_len;
             self.writer = Some(BufWriter::new(file));
         }
 
         let needed = u64::try_from(line.len().saturating_add(1)).unwrap_or(u64::MAX);
-        if self.bytes_today.saturating_add(needed) > self.max_bytes_per_day {
+        if self.bytes_today.saturating_add(needed) > max_bytes_per_day {
             return Ok(false);
         }
         if let Some(writer) = &mut self.writer {
@@ -748,35 +1071,57 @@ impl DailyWriter {
 fn run_writer_loop(
     mut rx: mpsc::Receiver<PendingCapture>,
     dir: &Path,
-    max_bytes_per_day: u64,
+    runtime_config: &RwLock<RuntimeCaptureConfig>,
+    stats: &Mutex<CaptureStatsSnapshot>,
     metrics: &CaptureMetrics,
 ) {
-    let mut daily = DailyWriter::new(dir, max_bytes_per_day);
+    let mut daily = DailyWriter::new(dir);
     while let Some(pending) = rx.blocking_recv() {
-        let Some((record, redactions)) = build_redacted_record(pending) else {
-            metrics.record_drop("invalid_json");
+        let Some((record, redactions, model_label, principal_label)) =
+            build_redacted_record(pending)
+        else {
+            metrics.record_drop(stats, "invalid_json");
             continue;
         };
         let Ok(line) = serde_json::to_vec(&record) else {
-            metrics.record_drop("serialize_error");
+            metrics.record_drop(stats, "serialize_error");
             continue;
         };
+        let max_bytes_per_day = runtime_config.read().max_bytes_per_day;
         let day = utc_day_string(unix_ms());
-        match daily.write_line(&day, &line) {
+        match daily.write_line(&day, &line, max_bytes_per_day) {
             Ok(true) => {
+                let written_bytes = u64::try_from(line.len().saturating_add(1)).unwrap_or(0);
                 metrics.written.inc();
-                metrics
-                    .bytes
-                    .inc_by(u64::try_from(line.len().saturating_add(1)).unwrap_or(0));
+                metrics.bytes.inc_by(written_bytes);
                 if redactions > 0 {
                     metrics.redactions.inc_by(redactions);
                 }
+                let mut s = stats.lock();
+                s.written_total = s.written_total.saturating_add(1);
+                s.bytes_total = s.bytes_total.saturating_add(written_bytes);
+                s.redactions_total = s.redactions_total.saturating_add(redactions);
+                s.bytes_today = daily.bytes_today;
+                s.current_file.clone_from(&daily.current_file);
+                if !model_label.is_empty() {
+                    let count = s.by_model.entry(model_label).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                if !principal_label.is_empty() {
+                    let count = s.by_principal.entry(principal_label).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
             }
             Ok(false) => {
-                metrics.record_drop("daily_budget_exceeded");
+                metrics.record_drop(stats, "daily_budget_exceeded");
+                let mut s = stats.lock();
+                s.bytes_today = daily.bytes_today;
+                if daily.current_file.is_some() {
+                    s.current_file.clone_from(&daily.current_file);
+                }
             }
             Err(err) => {
-                metrics.record_drop("io_error");
+                metrics.record_drop(stats, "io_error");
                 tracing::warn!(error = %err, "failed writing traffic capture record");
             }
         }
@@ -786,7 +1131,7 @@ fn run_writer_loop(
     }
 }
 
-fn build_redacted_record(pending: PendingCapture) -> Option<(Value, u64)> {
+fn build_redacted_record(pending: PendingCapture) -> Option<(Value, u64, String, String)> {
     let req_json: Value = serde_json::from_slice(&pending.request_body).ok()?;
     let req_obj = req_json.as_object()?;
 
@@ -808,7 +1153,9 @@ fn build_redacted_record(pending: PendingCapture) -> Option<(Value, u64)> {
                 .map(str::to_owned)
         })
         .unwrap_or_default();
-    out.insert("model".to_owned(), Value::String(model));
+    let principal = pending.principal;
+    out.insert("model".to_owned(), Value::String(model.clone()));
+    out.insert("principal".to_owned(), Value::String(principal.clone()));
     out.insert("upstream".to_owned(), json!(pending.upstream));
     out.insert("stream".to_owned(), json!(pending.streaming));
     if let Some(pt) = pending.prompt_tokens {
@@ -884,7 +1231,196 @@ fn build_redacted_record(pending: PendingCapture) -> Option<(Value, u64)> {
     if let Value::Object(ref mut map) = value {
         map.insert("redactions".to_owned(), json!(redactions));
     }
-    Some((value, redactions))
+    Some((value, redactions, model, principal))
+}
+
+// ---------------------------------------------------------------- Admin API
+
+/// Principal choice advertised to the capture filter editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CapturePrincipalOption {
+    pub key: String,
+    pub name: String,
+    pub kind: &'static str,
+}
+
+/// JSON payload returned by `GET /api/capture` and `PUT /api/capture`.
+#[derive(Clone, Debug, Serialize)]
+pub struct CaptureStatusResponse {
+    pub configured: bool,
+    pub writable: bool,
+    pub capture_dir: Option<String>,
+    pub config: RuntimeCaptureConfig,
+    pub stats: CaptureStatsSnapshot,
+    pub available_models: Vec<String>,
+    pub available_principals: Vec<CapturePrincipalOption>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateCaptureRequest {
+    enabled: bool,
+    #[serde(default)]
+    models: BTreeSet<String>,
+    #[serde(default)]
+    principals: BTreeSet<String>,
+    sample_rate: f64,
+    max_bytes_per_day: u64,
+}
+
+#[derive(Clone)]
+struct CaptureApiState {
+    capture: Arc<TrafficCapture>,
+    accounting: Arc<Accounting>,
+    configured_models: Arc<Vec<String>>,
+    writable: bool,
+}
+
+/// Full read+write Admin API router for traffic capture (`/api/capture`).
+/// Mount behind `UiAuth::protect`.
+pub fn router(
+    capture: Arc<TrafficCapture>,
+    accounting: Arc<Accounting>,
+    configured_models: Vec<String>,
+) -> Router {
+    let state = CaptureApiState {
+        capture,
+        accounting,
+        configured_models: Arc::new(configured_models),
+        writable: true,
+    };
+    Router::new()
+        .route(
+            "/api/capture",
+            get(get_capture_status).put(put_capture_config),
+        )
+        .with_state(state)
+}
+
+/// Read-only Admin API router for unauthenticated deployments (`GET /api/capture`).
+pub fn read_router(
+    capture: Arc<TrafficCapture>,
+    accounting: Arc<Accounting>,
+    configured_models: Vec<String>,
+) -> Router {
+    let state = CaptureApiState {
+        capture,
+        accounting,
+        configured_models: Arc::new(configured_models),
+        writable: false,
+    };
+    Router::new()
+        .route("/api/capture", get(get_capture_status))
+        .with_state(state)
+}
+
+fn json_no_store<T: Serialize>(status: StatusCode, value: &T) -> Response {
+    let mut response = (status, Json(value)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    json_no_store(status, &json!({ "error": message.into() }))
+}
+
+fn build_status_response(state: &CaptureApiState) -> CaptureStatusResponse {
+    let config = state.capture.runtime_config();
+    let snapshot = state.capture.stats_snapshot();
+
+    let mut models = BTreeSet::new();
+    for m in state.configured_models.iter() {
+        if !m.trim().is_empty() {
+            models.insert(m.clone());
+        }
+    }
+    for m in &config.models {
+        models.insert(m.clone());
+    }
+    for m in snapshot.by_model.keys() {
+        models.insert(m.clone());
+    }
+
+    let mut principals: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+    principals.insert(
+        PRINCIPAL_MASTER.to_owned(),
+        ("master token".to_owned(), "master"),
+    );
+    if !state.accounting.tokens_enabled() {
+        principals.insert(
+            PRINCIPAL_ANONYMOUS.to_owned(),
+            ("anonymous".to_owned(), "anonymous"),
+        );
+    }
+    for token in state.accounting.list_tokens() {
+        principals.insert(token.id, (token.name, "token"));
+    }
+    for p in config.principals.iter().chain(snapshot.by_principal.keys()) {
+        principals
+            .entry(p.clone())
+            .or_insert_with(|| match p.as_str() {
+                PRINCIPAL_MASTER => ("master token".to_owned(), "master"),
+                PRINCIPAL_ANONYMOUS => ("anonymous".to_owned(), "anonymous"),
+                _ => (p.clone(), "token"),
+            });
+    }
+
+    CaptureStatusResponse {
+        configured: state.capture.is_configured(),
+        writable: state.writable,
+        capture_dir: state.capture.capture_dir().map(|p| p.display().to_string()),
+        config,
+        stats: snapshot,
+        available_models: models.into_iter().collect(),
+        available_principals: principals
+            .into_iter()
+            .map(|(key, (name, kind))| CapturePrincipalOption { key, name, kind })
+            .collect(),
+    }
+}
+
+#[allow(clippy::unused_async)]
+async fn get_capture_status(State(state): State<CaptureApiState>) -> Response {
+    let payload = build_status_response(&state);
+    json_no_store(StatusCode::OK, &payload)
+}
+
+async fn put_capture_config(
+    State(state): State<CaptureApiState>,
+    Json(body): Json<UpdateCaptureRequest>,
+) -> Response {
+    let capture = Arc::clone(&state.capture);
+    let next = RuntimeCaptureConfig {
+        enabled: body.enabled,
+        models: body.models,
+        principals: body.principals,
+        sample_rate: body.sample_rate,
+        max_bytes_per_day: body.max_bytes_per_day,
+    };
+    let result = tokio::task::spawn_blocking(move || capture.update_config(next)).await;
+    match result {
+        Ok(Ok(_)) => {
+            let payload = build_status_response(&state);
+            json_no_store(StatusCode::OK, &payload)
+        }
+        Ok(Err(ConfigError::Unconfigured)) => {
+            error_response(StatusCode::CONFLICT, ConfigError::Unconfigured.to_string())
+        }
+        Ok(Err(ConfigError::Invalid(msg))) => error_response(StatusCode::BAD_REQUEST, msg),
+        Ok(Err(ConfigError::Persist(msg))) => {
+            tracing::error!(error = %msg, "failed persisting traffic capture config");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist capture configuration: {msg}"),
+            )
+        }
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "capture configuration task failed",
+        ),
+    }
 }
 
 /// Recursively redact secrets from every string in a JSON value.
@@ -1355,12 +1891,18 @@ mod tests {
         // Non-matching model is skipped.
         assert!(
             capture
-                .begin_request(Endpoint::Chat, Some("other-model"), &req, true)
+                .begin_request(Endpoint::Chat, Some("other-model"), "master", &req, true)
                 .is_none()
         );
 
         let mut collector = capture
-            .begin_request(Endpoint::Chat, Some("deepseek-v4.1-flash"), &req, true)
+            .begin_request(
+                Endpoint::Chat,
+                Some("deepseek-v4.1-flash"),
+                "tok_abc123",
+                &req,
+                true,
+            )
             .expect("selected");
         collector.feed_chunk(
             b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \",\"content\":\"hi \"}}]}\n\n",
@@ -1385,6 +1927,7 @@ mod tests {
         let contents = fs::read_to_string(&file_path).expect("capture file written");
         let parsed: Value = serde_json::from_str(contents.trim()).expect("valid jsonl");
         assert_eq!(parsed["model"], "deepseek-v4.1-flash");
+        assert_eq!(parsed["principal"], "tok_abc123");
         assert_eq!(parsed["prompt_tokens"], 12);
         assert_eq!(parsed["completion_tokens"], 4);
         assert_eq!(parsed["cached_tokens"], 8);
@@ -1418,7 +1961,13 @@ mod tests {
 
         for idx in 0..5 {
             let mut collector = capture
-                .begin_request(Endpoint::Chat, Some("deepseek-v4.1-flash"), &req, false)
+                .begin_request(
+                    Endpoint::Chat,
+                    Some("deepseek-v4.1-flash"),
+                    "master",
+                    &req,
+                    false,
+                )
                 .expect("selected");
             collector.feed_chunk(resp);
             capture.finish_request(collector, Some(format!("req-{idx}")), 0, &usage);
@@ -1432,6 +1981,274 @@ mod tests {
         assert_eq!(lines.len(), 1, "daily 400B cap should allow only 1 record");
         let parsed: Value = serde_json::from_str(lines[0]).expect("valid json");
         assert_eq!(parsed["assistant"]["content"], "world");
+        assert_eq!(parsed["principal"], "master");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_toggle_and_principal_filtering() {
+        let dir =
+            std::env::temp_dir().join(format!("ramjet-capture-toggle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let settings = Settings {
+            dir: Some(dir.clone()),
+            enabled: false,
+            ..Settings::default()
+        };
+        let capture = TrafficCapture::new(settings, None).unwrap();
+        assert!(capture.is_configured());
+        assert!(!capture.is_enabled());
+
+        let req = Bytes::from_static(
+            br#"{"model":"glm-5.3-flash","messages":[{"role":"user","content":"ping"}]}"#,
+        );
+        // Disabled initially -> nothing captured.
+        assert!(
+            capture
+                .begin_request(Endpoint::Chat, Some("glm-5.3-flash"), "master", &req, false)
+                .is_none()
+        );
+
+        // Enable live and restrict to principal "tok_allowed".
+        capture
+            .update_config(RuntimeCaptureConfig {
+                enabled: true,
+                models: BTreeSet::new(),
+                principals: BTreeSet::from(["tok_allowed".to_owned()]),
+                sample_rate: 1.0,
+                max_bytes_per_day: 1_000_000,
+            })
+            .unwrap();
+        assert!(capture.is_enabled());
+
+        // Non-matching principal is skipped.
+        assert!(
+            capture
+                .begin_request(Endpoint::Chat, Some("glm-5.3-flash"), "master", &req, false)
+                .is_none()
+        );
+
+        // Matching principal is captured and recorded.
+        let mut collector = capture
+            .begin_request(
+                Endpoint::Chat,
+                Some("glm-5.3-flash"),
+                "tok_allowed",
+                &req,
+                false,
+            )
+            .expect("matching principal selected");
+        collector.feed_chunk(
+            br#"{"choices":[{"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}"#,
+        );
+        capture.finish_request(
+            collector,
+            Some("req-toggle".to_owned()),
+            0,
+            &Accumulator::default(),
+        );
+
+        // Wait briefly for background writer to process the single record.
+        for _ in 0..50 {
+            if capture.stats_snapshot().written_total == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let stats = capture.stats_snapshot();
+        assert_eq!(stats.written_total, 1);
+        assert!(stats.bytes_total > 0);
+        assert_eq!(stats.bytes_today, stats.bytes_total);
+        assert!(stats.current_file.is_some());
+        assert_eq!(stats.by_model.get("glm-5.3-flash"), Some(&1));
+        assert_eq!(stats.by_principal.get("tok_allowed"), Some(&1));
+
+        drop(capture);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_persistence_round_trip_overrides_env_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "ramjet-capture-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let initial = Settings {
+            dir: Some(dir.clone()),
+            enabled: false,
+            models: BTreeSet::from(["env-model".to_owned()]),
+            sample_rate: 1.0,
+            max_bytes_per_day: 2_000_000,
+            ..Settings::default()
+        };
+        let capture = TrafficCapture::new(initial.clone(), None).unwrap();
+        let updated = RuntimeCaptureConfig {
+            enabled: true,
+            models: BTreeSet::from(["qwen4-35b".to_owned()]),
+            principals: BTreeSet::from(["master".to_owned(), "tok_1".to_owned()]),
+            sample_rate: 0.25,
+            max_bytes_per_day: 512_000,
+        };
+        capture.update_config(updated.clone()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(CONFIG_FILE_NAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(capture);
+
+        // Reload with original env defaults — persisted file must win.
+        let reloaded = TrafficCapture::new(initial, None).unwrap();
+        assert_eq!(reloaded.runtime_config(), updated);
+        assert!(reloaded.is_enabled());
+        drop(reloaded);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn admin_api_get_and_put_routes() {
+        let dir =
+            std::env::temp_dir().join(format!("ramjet-capture-api-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let settings = Settings {
+            dir: Some(dir.clone()),
+            enabled: false,
+            ..Settings::default()
+        };
+        let capture = Arc::new(TrafficCapture::new(settings, None).unwrap());
+        let accounting = Arc::new(Accounting::passive(Some("secret-master"), Vec::new()));
+        let app = router(
+            Arc::clone(&capture),
+            accounting,
+            vec!["glm-5.3-flash".to_owned(), "qwen4-35b".to_owned()],
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/capture");
+
+        // GET initial status.
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["configured"], true);
+        assert_eq!(body["writable"], true);
+        assert_eq!(body["config"]["enabled"], false);
+        assert_eq!(
+            body["available_models"],
+            json!(["glm-5.3-flash", "qwen4-35b"])
+        );
+        assert!(
+            body["available_principals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["key"] == "master")
+        );
+
+        // PUT valid update.
+        let resp = client
+            .put(&url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "enabled": true,
+                    "models": ["glm-5.3-flash"],
+                    "principals": ["master"],
+                    "sample_rate": 0.5,
+                    "max_bytes_per_day": 1_048_576
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let updated: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(updated["config"]["enabled"], true);
+        assert_eq!(updated["config"]["models"], json!(["glm-5.3-flash"]));
+        assert_eq!(updated["config"]["principals"], json!(["master"]));
+        assert_eq!(updated["config"]["sample_rate"], 0.5);
+        assert_eq!(updated["config"]["max_bytes_per_day"], 1_048_576);
+        assert!(capture.is_enabled());
+
+        // PUT invalid sample_rate -> 400.
+        let bad = client
+            .put(&url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "enabled": true,
+                    "models": [],
+                    "principals": [],
+                    "sample_rate": 1.5,
+                    "max_bytes_per_day": 1_048_576
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        server.abort();
+        drop(capture);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn admin_api_unconfigured_returns_conflict_on_put() {
+        let capture = Arc::new(TrafficCapture::disabled());
+        let accounting = Arc::new(Accounting::passive(None, Vec::new()));
+        let app = router(capture, accounting, Vec::new());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/capture");
+
+        let get_resp = client.get(&url).send().await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body: Value = serde_json::from_slice(&get_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(get_body["configured"], false);
+
+        let put_resp = client
+            .put(&url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "enabled": true,
+                    "models": [],
+                    "principals": [],
+                    "sample_rate": 1.0,
+                    "max_bytes_per_day": 1_048_576
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::CONFLICT);
+
+        server.abort();
     }
 }
